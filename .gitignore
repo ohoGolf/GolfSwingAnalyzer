@@ -1,0 +1,54 @@
+# 生成物（Releasesに置く配布物はリポジトリに入れない）
+dist/
+*.zip
+GolfSwingAnalyzer.*.html
+GolfSwingAnalyzer-src-*.zip
+
+# 中継プログラム同梱バイナリ（ReleasesのZIPにのみ含める）
+relay/bin/
+relay/python/
+relay/recordings/
+relay/backup-*/
+relay/__pycache__/
+
+# 録画・動画・画像（個人情報・容量のため入れない）
+recordings/
+test-videos/
+batch-setup-images/
+problem-images/
+converted-videos/
+*.mp4
+*.mov
+*.MOV
+*.MP4
+*.mkv
+*.jpg
+*.jpeg
+*.png
+*.PNG
+# ただしアイコン画像は入れる
+!relay/icon/*.png
+!relay/icon/*.ico
+!relay/icon/*.icns
+
+# 解析・作業用
+analysis/
+test-page/
+__pycache__/
+*.pyc
+
+# 認証情報・個人設定
+.env
+*.env
+credentials*
+*secret*
+*.pem
+*.key
+id_rsa*
+.netrc
+
+# OS・編集器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
