@@ -27,7 +27,7 @@ MAC_HEADER = r'''#!/bin/bash
 #   bin/ffmpeg-macos-arm64 / bin/ffmpeg-macos-amd64
 # 中継プログラム本体はこのファイルの中に埋め込まれています。
 # 終了するには Ctrl+C を押してください。
-# ポートを変える場合: ./start-relay.command --port 8766
+# ポートは8765から空きを自動で使います（2つ目は8766）。明示する場合: ./start-relay.command --port 8766
 # 同梱ファイルの確認だけ行う場合: ./start-relay.command --setup
 # GolfSwingAnalyzer を開かない場合: ./start-relay.command --no-open-gsa
 # ============================================================
@@ -284,8 +284,19 @@ fi
 exit "$RELAY_EXIT"
 '''
 
+# Windows用ヘッダーは cp932 で書き出す（下の main 参照）。
+# 以前は全体 UTF-8 で先頭 chcp 65001 だったが、cmd がコードページ
+# 変更でバッチファイルの読み取り位置を誤り、rem／echo 行の途中からを
+# コマンドとして実行して文字化けエラーになった（2026-12-25
+# インストーラー警告詳細: 「フォルダに同梱した…」
+# 「空きを自動で使います（2つ目は8766）…」
+# 「ものは同梱されています… is not recognized」）。
+# インストーラー／アンインストーラーと同じ cp932 にそろえ、
+# --setup ではコードページを変えない。中継本体（Python）の実行直前
+# だけ chcp 65001 にし、その後に cmd が読む行は ASCII だけにする
+# （Python の日本語出力・カメラ名等を UTF-8 で表示するため）。
 WIN_HEADER = r'''@echo off
-chcp 65001 >nul
+chcp 932 >nul
 rem ============================================================
 rem GolfSwingAnalyzer 中継プログラム（Windows）
 rem
@@ -296,7 +307,7 @@ rem   python\windows\python.exe
 rem   bin\ffmpeg.exe
 rem 中継プログラム本体はこのファイルの中に埋め込まれています。
 rem 終了するには Ctrl+C を押してください。
-rem ポートを変える場合: start-relay.bat --port 8766
+rem ポートは8765から空きを自動で使います（2つ目は8766）。明示する場合: start-relay.bat --port 8766
 rem 同梱ファイルの確認だけ行う場合: start-relay.bat --setup
 rem GolfSwingAnalyzer を開かない場合: start-relay.bat --no-open-gsa
 rem ============================================================
@@ -359,17 +370,21 @@ set "RELAY_BAT=%~f0"
 set "RELAY_TMP_PY=%TEMP%\gsa-relay-%RANDOM%%RANDOM%.py"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$lines=[IO.File]::ReadAllLines($env:RELAY_BAT,[Text.Encoding]::UTF8); $i=[Array]::IndexOf($lines,'#__RELAY_PYTHON_BELOW__'); if($i -lt 0){exit 1}; [IO.File]::WriteAllLines($env:RELAY_TMP_PY,$lines[($i+1)..($lines.Count-1)],[Text.Encoding]::UTF8)"
 if errorlevel 1 goto extract_failed
+rem Python の日本語出力を UTF-8 で表示するため、実行直前だけ
+rem コードページを変える。これ以降 cmd が読む行は ASCII だけにする
+rem （コードページ変更後の読み取りずれで日本語行の途中が
+rem   コマンドとして実行されるのを防ぐ。2026-12-25 報告）。
+chcp 65001 >nul
 %PY_CMD% "%RELAY_TMP_PY%" %FFMPEG_ARG% %RELAY_ARGS%
 set "RELAY_EXIT=%ERRORLEVEL%"
 del "%RELAY_TMP_PY%" >nul 2>nul
-rem 正常終了（すべて終了・自動終了・Ctrl+C）したらキー待ちをせずに終わり、
-rem ダブルクリックで開いたウインドウも閉じる。以前はキー待ちのため
-rem ウインドウが残っていた（2026-12-20 報告）。
-rem エラー終了時は内容を読めるよう、キー待ちして残す。
+rem Normal exit: close without waiting for a key (2026-12-20 report).
+rem Error exit: wait for a key so the message can be read.
+rem ASCII only below this point (see the chcp note above).
 if "%RELAY_EXIT%"=="0" exit /b 0
 echo.
-echo 中継プログラムがエラーで終了しました。
-if not "%RELAY_NOPAUSE%"=="1" echo 何かキーを押すと閉じます。
+echo The relay program ended with an error.
+if not "%RELAY_NOPAUSE%"=="1" echo Press any key to close.
 if not "%RELAY_NOPAUSE%"=="1" pause >nul
 exit /b %RELAY_EXIT%
 
@@ -393,9 +408,18 @@ def main():
     mac_path.write_text(mac, encoding="utf-8", newline="\n")
     mac_path.chmod(0o755)
 
-    win = WIN_HEADER + code.rstrip("\n") + "\n"
+    # Windows: バッチ部分（ヘッダー）は cp932、埋め込んだ Python
+    # コードは UTF-8 の混在で書き出す。取り出し側はファイル全体を
+    # UTF-8 として読み、マーカー行より後だけを書き出すため、
+    # ヘッダーの日本語が化けても Python コードには影響しない。
+    # 全体を UTF-8 にして先頭で chcp 65001 すると、cmd が
+    # 読み取り位置を誤って rem／echo 行の途中を実行した
+    # （2026-12-25 報告。上の WIN_HEADER のコメント参照）。
+    win_header = WIN_HEADER.replace("\n", "\r\n").encode("cp932")
+    win_code = (code.rstrip("\n") + "\n").replace("\n", "\r\n") \
+        .encode("utf-8")
     win_path = BASE / "start-relay.bat"
-    win_path.write_text(win.replace("\n", "\r\n"), encoding="utf-8", newline="")
+    win_path.write_bytes(win_header + win_code)
     print(f"生成しました: {mac_path} ({mac_path.stat().st_size} bytes)")
     print(f"生成しました: {win_path} ({win_path.stat().st_size} bytes)")
 

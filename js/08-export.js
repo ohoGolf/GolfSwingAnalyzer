@@ -95,17 +95,46 @@ let dmx = null, decNote = '';
 let dmxNgUrl = '';      // 形式非対応などで高速復号が使えないと分かったURL。計測経路が1枚ごとに試すようになったため、同じURLではファイル全体の読み直しを繰り返さない
 let dmxVerifiedKey = '', dmxVerifiedRot = 0;      // 向きの一致確認が済んだファイルと、その回転方向。dmx（ファイル全体のメモリ）は解析後に解放されるが、確認結果だけは残す。残さないと、フレームキャッシュ構築（js/07）が高速復号を使うたびに、向き確認のためにプレビュー要素をシークして表示位置を動かしてしまう
 function dmxFileKey(){ const f = S.file; return f ? videoSeq + '|' + (f.name || '') + ':' + (f.size || 0) + ':' + (f.lastModified || 0) + '|' + S.vw + 'x' + S.vh : ''; }      // 読み込み回数を含め、同名・同サイズでも別ファイルへ向き確認済みを引き継がない
-function decodeVerifiedForFile(){ return !!((dmx && dmx.url === S.url && dmx.verified) || (dmxVerifiedKey && dmxVerifiedKey === dmxFileKey())); }      // このファイルは向き確認済みで、プレビュー要素をシークせずに高速復号できるか
+function decodeVerifiedForFile(){ if (srcIsMjpeg()) return true;      // JPEGフレーム列は向き・寸法が確定しているので、動画要素との一致確認は要らない
+  return !!((dmx && dmx.url === S.url && dmx.verified) || (dmxVerifiedKey && dmxVerifiedKey === dmxFileKey())); }      // このファイルは向き確認済みで、プレビュー要素をシークせずに高速復号できるか
 async function demux(){      // MP4/MOVを直接読み、コマの位置・時刻・向きを取り出す（書き出し高速化。参考モジュール GolfSwingAnalyzer-Claude-fast4-2026.12.14.13.55 から移植）
+  if (srcIsMjpeg()) throw new Error('JPEGフレーム列はMP4として読まない');
   if (dmx && dmx.url === S.url) return dmx;
   if (dmxNgUrl && dmxNgUrl === S.url) throw new Error('この形式は高速復号を使わない');
   if (typeof MP4Box === 'undefined' || typeof DataStream === 'undefined') throw new Error('MP4解析部品が無い');
-  if (S.file && S.file.size > 600 * 1024 * 1024) throw new Error('ファイルが大きいため高速復号を使わない');      // ファイル全体をメモリへ読み出す方式のため、巨大ファイルでは従来方式に任せてメモリ不足を避ける
   const url0 = S.url, seq0 = videoSeq;
-  const buf = await (await fetch(url0)).arrayBuffer();
-  if (seq0 !== videoSeq || url0 !== S.url) throw new Error('動画が切り替わった');      // 読み込み中に切り替わった旧ファイルのサンプルを現動画として保持しない
-  const mf = MP4Box.createFile(); let info = null;
-  mf.onReady = x => info = x; buf.fileStart = 0; mf.appendBuffer(buf); mf.flush();
+  /* 索引構築は mdat 本体を読まない（2026-12-24：従来はファイル全体を
+     メモリへ読み出しており、録画が長いほど解析開始までが比例して
+     遅くなっていた。後ろから探索しても全体読みが支配的だった）。
+     トップレベルボックスのうち mdat はヘッダだけ、他（ftyp/moov/moof等）は
+     本体を、元の位置（fileStart）で MP4Box へ渡すと、サンプルの位置・
+     時刻・キーフレーム情報は全体読みと同じに得られる（実測確認）。
+     コマの実データは decodeAt が必要な区間だけ範囲読みする
+     （dmxEnsureData）。範囲読みできない形式だけ、従来の全体読みへ
+     落とす（600MB超では全体読み自体をしない） */
+  const srcFile = (S.srcFile && typeof S.srcFile.slice === 'function') ? S.srcFile : null;
+  let mf = null, info = null, buf = null, bufStart = 0;
+  const tops = srcFile ? await readTopBoxes(srcFile) : null;
+  if (seq0 !== videoSeq || url0 !== S.url) throw new Error('動画が切り替わった');
+  if (tops && tops.some(b => b.t === 'moov')) {
+    mf = MP4Box.createFile(); mf.onReady = x => info = x;
+    for (const b of tops) {
+      const len = b.t === 'mdat' ? b.hdr : b.sz;      // mdat はヘッダだけ渡し、本体は読まない
+      const part = await srcFile.slice(b.o, b.o + len).arrayBuffer();
+      if (seq0 !== videoSeq || url0 !== S.url) throw new Error('動画が切り替わった');
+      part.fileStart = b.o;
+      mf.appendBuffer(part);
+    }
+    mf.flush();
+    if (!info || !info.videoTracks.length) { mf = null; info = null; }      // 範囲読みで索引が作れなければ全体読みへ
+  }
+  if (!info) {
+    if (srcFile && srcFile.size > 600 * 1024 * 1024) throw new Error('ファイルが大きいため高速復号を使わない');
+    buf = await (await fetch(url0)).arrayBuffer();
+    if (seq0 !== videoSeq || url0 !== S.url) throw new Error('動画が切り替わった');      // 読み込み中に切り替わった旧ファイルのサンプルを現動画として保持しない
+    mf = MP4Box.createFile(); info = null;
+    mf.onReady = x => info = x; buf.fileStart = 0; mf.appendBuffer(buf); mf.flush();
+  }
   if (!info || !info.videoTracks.length) throw new Error('MP4/MOVとして読めない');
   const tr = info.videoTracks[0], trak = mf.getTrackById(tr.id), samples = trak.samples;
   const entry = trak.mdia.minf.stbl.stsd.entries[0], box = entry.avcC || entry.hvcC;
@@ -122,8 +151,20 @@ async function demux(){      // MP4/MOVを直接読み、コマの位置・時�
   const m = trak.tkhd.matrix, rot = Math.round(Math.atan2(m[1], m[0]) * 2 / Math.PI) * 90;
   const vKey = dmxFileKey();
   if (seq0 !== videoSeq || url0 !== S.url) throw new Error('動画が切り替わった');
-  if (vKey && vKey === dmxVerifiedKey) return dmx = { url: url0, buf, samples, ts, order, rank, cfg, rot: dmxVerifiedRot, verified: true };      // 同じファイルで向き確認済みなら、確認結果と回転方向を引き継ぐ（プレビュー要素をシークし直さない）
-  return dmx = { url: url0, buf, samples, ts, order, rank, cfg, rot };
+  if (vKey && vKey === dmxVerifiedKey) return dmx = { url: url0, buf, bufStart, srcFile, samples, ts, order, rank, cfg, rot: dmxVerifiedRot, verified: true };      // 同じファイルで向き確認済みなら、確認結果と回転方向を引き継ぐ（プレビュー要素をシークし直さない）
+  return dmx = { url: url0, buf, bufStart, srcFile, samples, ts, order, rank, cfg, rot };
+}
+async function dmxEnsureData(d, from, to){      // コマ実データの範囲 [from,to) を保持バッファに用意する。全体読み済みなら何もしない。範囲が重なる場合は和集合を読み直して保持し、解析の各区間（探索・詳細・補助線・書き出し）で読み直しを繰り返さない。和集合が大きくなり過ぎる場合は新しい範囲だけに置き換える（保持量を区間分に抑える）
+  if (d.buf && d.bufStart <= from && to <= d.bufStart + d.buf.byteLength) return;
+  if (!d.srcFile) throw new Error('MP4の範囲読みができません');
+  let start = from, end = to;
+  if (d.buf && from < d.bufStart + d.buf.byteLength && d.bufStart < to) {
+    const uStart = Math.min(from, d.bufStart), uEnd = Math.max(to, d.bufStart + d.buf.byteLength);
+    if (uEnd - uStart <= 256 * 1024 * 1024) { start = uStart; end = uEnd; }
+  }
+  const buf = await d.srcFile.slice(start, end).arrayBuffer();
+  if (buf.byteLength < end - start) throw new Error('MP4の範囲読みが途中で終わりました');
+  d.buf = buf; d.bufStart = start;
 }
 async function diffAsVideo(src, t, el){      // 向き・色の取り違えがないか、最初のコマを動画要素と比べ、平均差を返す。動画要素の提示が確認できなければ null（比べられない）。比べる要素を指定できる（フレームキャッシュ構築では構築用要素を使い、プレビュー表示位置を動かさない）
   el = el || wv;
@@ -137,9 +178,65 @@ async function diffAsVideo(src, t, el){      // 向き・色の取り違えが�
   for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]);
   return s / a.length;
 }
+
+/* MJPEGで処理方式のフレーム供給：保持しているJPEGフレーム列を
+   decodeAt と同じ約束（canvas＋実提示時刻pt、opts.outW/outH対応、
+   canvas.currentTime=pt）で渡す。回転は描画時に適用し、S.vw/vh は
+   回転後の寸法。時刻→フレーム番号はpts基準（格子ずれ対策）。
+   復号に失敗したフレームは黒塗り＋_gsaDecodeFailed 印で渡し、呼び出し側が
+   黒コマ保護・直前コマ代用で扱う（動画要素へは落とさない） */
+async function decodeMjpegBlob(blob){
+  if (typeof createImageBitmap === 'function') {
+    try { return await createImageBitmap(blob); } catch (e) {}
+  }
+  return await new Promise((res, rej) => {
+    const url = URL.createObjectURL(blob), img = new Image();
+    img.onload = () => { try { URL.revokeObjectURL(url); } catch (e) {} res(img); };
+    img.onerror = () => { try { URL.revokeObjectURL(url); } catch (e) {} rej(new Error('JPEGを復号できません')); };
+    img.src = url;
+  });
+}
+async function decodeMjpegAt(times, onFrame, shouldAbort, opts){
+  const src = S.src, frames = src.frames, pts = src.ptsSec;
+  const outW = (opts && opts.outW) || S.vw, outH = (opts && opts.outH) || S.vh;
+  const rot = ((src.rotation || 0) % 360 + 360) % 360, side = rot % 180 !== 0;
+  const dw = (side ? S.vh : S.vw) * outW / S.vw, dh = (side ? S.vw : S.vh) * outH / S.vh;
+  const cv = document.createElement('canvas'); cv.width = cv.videoWidth = outW; cv.height = cv.videoHeight = outH;
+  const cx = cv.getContext('2d');
+  let got = 0, lastFi = -1, lastImg = null, lastFailed = false;
+  try {
+    for (let k = 0; k < times.length; k++) {
+      if ((shouldAbort && shouldAbort()) || intakeCancelPending()) { decNote = '中断のため停止'; break; }
+      const fi = mjpegFrameIndexAt(times[k]);
+      if (fi < 0) { decNote = 'JPEGフレームがありません'; break; }
+      if (fi !== lastFi) {
+        if (lastImg && lastImg.close) { try { lastImg.close(); } catch (e) {} }
+        lastImg = null; lastFailed = false; lastFi = fi;
+        try { lastImg = await decodeMjpegBlob(frames[fi]); }
+        catch (e) { lastFailed = true; console.warn('JPEGフレームを復号できませんでした', fi, e); }
+        if ((shouldAbort && shouldAbort()) || intakeCancelPending()) { decNote = '中断のため停止'; break; }
+      }
+      cx.setTransform(1, 0, 0, 1, 0, 0); cx.fillStyle = '#000'; cx.fillRect(0, 0, outW, outH);
+      if (lastImg && !lastFailed) {
+        cx.translate(outW / 2, outH / 2); cx.rotate(rot * Math.PI / 180);
+        cx.drawImage(lastImg, -dw / 2, -dh / 2, dw, dh);
+        cv._gsaDecodeFailed = false;
+      } else cv._gsaDecodeFailed = true;
+      cv.currentTime = pts[fi];
+      await onFrame(cv, k, pts[fi]);
+      got++;
+    }
+    if (got >= times.length) decNote = '';
+    else if (!decNote) decNote = 'JPEGフレーム供給が途中で終了（' + got + ' / ' + times.length + ' コマ）';
+  } catch (e) { console.warn(e); decNote = e.message || String(e); }
+  finally { if (lastImg && lastImg.close) { try { lastImg.close(); } catch (e) {} } }
+  return got;
+}
 // times（昇順）の各時刻のコマを順に onFrame へ渡す。処理できた数を返し、残りは呼び出し側が従来方式で行う。
 // shouldAbort が真を返したら途中で打ち切る（解析スキャンで復号が極端に遅い環境向け。書き出しでは渡さない）
-async function decodeAt(times, onFrame, shouldAbort, opts){      // opts.outW/outH: 復号画をその大きさのキャンバスへ直接描く（フレームキャッシュ構築用。原寸キャンバスへ描いてから縮小する二重の大きな描画を避け、構築を再生速度に追いつかせる）。opts.verifyEl: 向き確認に使う動画要素
+async function decodeAt(times, onFrame, shouldAbort, opts){      // JPEG方式では冒頭でJPEGフレーム供給へ分岐する（下流は同じcanvas約束）
+  if (srcIsMjpeg()) return decodeMjpegAt(times, onFrame, shouldAbort, opts);
+  // opts.outW/outH: 復号画をその大きさのキャンバスへ直接描く（フレームキャッシュ構築用。原寸キャンバスへ描いてから縮小する二重の大きな描画を避け、構築を再生速度に追いつかせる）。opts.verifyEl: 向き確認に使う動画要素
   let got = 0, dec = null; const q = [];
   try {
     if (!('VideoDecoder' in window)) throw new Error('VideoDecoder非対応');
@@ -147,6 +244,16 @@ async function decodeAt(times, onFrame, shouldAbort, opts){      // opts.outW/ou
     const idx = []; let p = 0;
     for (const t of times) { while (p + 1 < N && ts[order[p + 1]] <= t * 1e6 + 100) p++; idx.push(p); }
     let i = order[idx[0]]; while (i > 0 && !(samples[i].is_sync && ts[i] <= ts[order[idx[0]]])) i--;
+    // 復号に必要なのは、対象区間の提示コマ（idx[0]〜idx[末尾]）を出すための
+    // 復号順サンプルだけ。従来はキューが空く限り区間の後ろまで先読み復号して
+    // 捨てていたため、範囲読みの範囲も定まらなかった。必要な最後のサンプルで
+    // 止め、その実データ範囲だけを読み出す（ダウンスイング〜インパクトの
+    // 実コマは区間内なので全て復号される。区間外を捨てるだけ）
+    let feedEnd = i;
+    for (let pos = idx[0]; pos <= idx[idx.length - 1]; pos++) if (order[pos] > feedEnd) feedEnd = order[pos];
+    let dataFrom = Infinity, dataTo = 0;
+    for (let k = i; k <= feedEnd; k++) { const s = samples[k]; if (s.offset < dataFrom) dataFrom = s.offset; if (s.offset + s.size > dataTo) dataTo = s.offset + s.size; }
+    await dmxEnsureData(d, dataFrom, dataTo);
     const outW = (opts && opts.outW) || S.vw, outH = (opts && opts.outH) || S.vh;
     const src = document.createElement('canvas'); src.width = src.videoWidth = outW; src.height = src.videoHeight = outH;
     const sx = src.getContext('2d'), side = d.rot % 180 !== 0, dw = (side ? S.vh : S.vw) * outW / S.vw, dh = (side ? S.vw : S.vh) * outH / S.vh;
@@ -158,9 +265,9 @@ async function decodeAt(times, onFrame, shouldAbort, opts){      // opts.outW/ou
     dec.configure(d.cfg);
     while (got < times.length) {
       if (err) throw err;
-      if (shouldAbort && shouldAbort()) throw new Error('復号が遅いため従来方式へ');      // 最初のコマ取得前でも中断判定する（操作・書き出し開始後に構築用復号が動き続けない）
-      for (; i < N && dec.decodeQueueSize < 8 && q.length < 6; i++) { const s = samples[i]; dec.decode(new EncodedVideoChunk({ type: s.is_sync ? 'key' : 'delta', timestamp: ts[i], data: new Uint8Array(d.buf, s.offset, s.size) })); }
-      if (i >= N && !flushed) { flushed = true; dec.flush().then(() => { done = true; kick(); }, e => { err = e; kick(); }); }
+      if ((shouldAbort && shouldAbort()) || intakeCancelPending()) throw new Error('復号が遅いため従来方式へ');      // 最初のコマ取得前でも中断判定する（操作・書き出し開始後に構築用復号が動き続けない）。解析中断（「設定」）でも打ち切る。呼び出し側は世代を見て従来方式へ落とさない
+      for (; i <= feedEnd && dec.decodeQueueSize < 8 && q.length < 6; i++) { const s = samples[i]; dec.decode(new EncodedVideoChunk({ type: s.is_sync ? 'key' : 'delta', timestamp: ts[i], data: new Uint8Array(d.buf, s.offset - d.bufStart, s.size) })); }
+      if (i > feedEnd && !flushed) { flushed = true; dec.flush().then(() => { done = true; kick(); }, e => { err = e; kick(); }); }
       const f = q.shift();
       if (!f) {
         if (done) break;
@@ -206,7 +313,7 @@ function exportSize(win){      // 書き出し解像度：既定（S.expW=0）�
 async function exportVideo(){
   if (S.busy || !S.analyzed || (typeof intakeBusy !== 'undefined' && intakeBusy) || S.restoring) return;
   if (typeof recStopPending !== 'undefined' && recStopPending) return;      // 録画終了直後の解析準備中に書き出しを割り込ませない（中継の変換待ちで書き出しが始まると、変換後の自動読み込みが書き出し中ガードで失われる）
-  if ((typeof recMR !== 'undefined' && recMR) || !$('#recModal').classList.contains('hidden') || !$('#relayModal').classList.contains('hidden') || (typeof relayKnownRecording !== 'undefined' && relayKnownRecording === true)) { showError('録画画面を開いている間は書き出せません。録画を終えるか画面を閉じてからお試しください。', true); return; }      // 録画完了の取り込みと書き出しが同じ状態を取り合い、録れた分を失わないようにする
+  if ((typeof recMR !== 'undefined' && recMR) || !$('#recModal').classList.contains('hidden') || !$('#relayModal').classList.contains('hidden') || ((typeof relayKnownRecording !== 'undefined' && relayKnownRecording === true) && !(typeof relayStopCancelled === 'function' && relayStopCancelled()))) { showError('録画画面を開いている間は書き出せません。録画を終えるか画面を閉じてからお試しください。', true); return; }      // 変換中に解析だけ中断した場合は、前の動画の書き出しを妨げない（変換完了しても自動読み込みしない）      // 録画完了の取り込みと書き出しが同じ状態を取り合い、録れた分を失わないようにする
   S.busy = true; $('#btnExport').disabled = true; $('#btnExportTop').disabled = true;      // 保存先選択の待ち時間も含めて予約する（選択中に2回目の書き出し・取り込み・録画が割り込まない）
   stopPlayAll();      // 復帰中・開始待ち中の自動再開も含めて止める
   previewGen++; stepQueue.length = 0; stepTargetIdx = null; previewNext = null; previewBusy = false; previewLoopPromise = null;      // 進行中のコマ操作・シークを取り消し、書き出しのシークと競合させない（取り消された指示は再投入されない）
@@ -262,7 +369,7 @@ async function exportVideo(){
     const emit = (cv, k) => { const vf = new VideoFrame(cv, { timestamp: Math.round(k * 1e6 / fps), duration: Math.round(1e6 / fps) }); enc.encode(vf, { keyFrame: k % kf === 0 }); vf.close(); };
     // 高速復号が使えない場合の次善策：1コマずつシークせず、ゆっくり再生しながら連続で取り込む。
     // コマ抜け・停滞・黒コマが出たら止め、そのコマは従来のシーク方式で取る（黒コマは焼き込まない）
-    let fast = 'requestVideoFrameCallback' in HTMLVideoElement.prototype, rate = Math.min(1, 40 / fps), shortRuns = 0, fastCount = 0;
+    let fast = !srcIsMjpeg() && 'requestVideoFrameCallback' in HTMLVideoElement.prototype, rate = Math.min(1, 40 / fps), shortRuns = 0, fastCount = 0;
     if (fast && wv !== video) { wv.style.cssText = 'position:fixed;left:0;bottom:0;width:160px;height:90px;opacity:0.01;pointer-events:none'; document.body.appendChild(wv); }      // 作業用要素は画面に出ていないと提示確認が発火しない環境があるため、見えない大きさで置く
     const playPass = from => new Promise(res => {
       let k = from, done = false, id = 0, timer = 0;
@@ -307,7 +414,19 @@ async function exportVideo(){
       const a = performance.now(); while (enc.encodeQueueSize > 8 && !encErr) await sleep(2); tm.enc += performance.now() - a;
       if (k % 10 === 9 || k === n - 1) prog(k + 1);
     });
-    for (let k = kDec; k < n; ) {
+    if (srcIsMjpeg() && kDec < n) {      // JPEG方式の不足分：シーク・連続取り込みへ落とさず、直前の正常コマで代用して注意表示する
+      for (let k = kDec; k < n; k++) {
+        if (encErr) throw encErr;
+        const cv = cvs[0] !== goodCv ? cvs[0] : cvs[1], ctx = cvCtxs[cvs.indexOf(cv)];
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        if (goodCv) ctx.drawImage(goodCv, 0, 0);
+        else { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, pick.W, pick.H); if ((!S.expSnapshot || S.expSnapshot.linesOn)) drawLinesWin(ctx, win, pick.W, true); }
+        blackFallbacks++;
+        emit(cv, k); prog(k + 1);
+        while (enc.encodeQueueSize > 8 && !encErr) await sleep(2);
+      }
+    }
+    for (let k = srcIsMjpeg() ? n : kDec; k < n; ) {
       if (encErr) throw encErr;
       const target = t0 + (k + 0.5) / fps;
       const cv = cvs[0] !== goodCv ? cvs[0] : cvs[1];      // 控えのキャンバスは上書きしない
@@ -391,7 +510,7 @@ async function exportVideo(){
     dmx = null;      // 高速復号のために読み出したファイルのメモリを解放する
     try { wv.pause(); wv.playbackRate = 1; if (wv !== video) wv.remove(); } catch (e) {}      // 連続取り込みで置いた作業用要素を片付ける
     if (shared) S.rtExport = false; else releaseWork();                // PC：作業用の動画要素を解放して、メモリを空ける
-    try { await seek(previewT, video); paint(); updateTimeUI(); } catch (e) {}       // プレビューを元の位置に戻して描き直す
+    try { if (srcIsMjpeg()) { await showAt(previewT); } else { await seek(previewT, video); paint(); } updateTimeUI(); } catch (e) {}       // プレビューを元の位置に戻して描き直す（JPEG方式はフレーム表示で戻す）
     S.expSnapshot = null;
     S.busy = false; $('#btnExport').disabled = false; $('#btnExportTop').disabled = false;      // 復帰シークが終わるまで busy を維持し、その間に始まったコマ送り・再書き出し・取り込みと競合しない
   }
@@ -410,6 +529,49 @@ async function exportRealtimeInner(ow, oh, win){
   const chunks = []; rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   let recErr = null; rec.onerror = e => { recErr = e; try { video.pause(); } catch (err) {} };      // エラーで止まった録画を成功として保存しない
   const stopped = new Promise(res => { rec.onstop = res; });
+  if (srcIsMjpeg()) {      // JPEG方式：動画要素を再生せず、JPEGフレームを実時間ペースで描いて録画する。取得できないコマは直前コマで代用する
+    const fps = S.fps || 30, t0 = S.start, n = Math.max(1, Math.floor((S.end - S.start) * fps));
+    const goodCv2 = document.createElement('canvas'); goodCv2.width = ow; goodCv2.height = oh;
+    const goodCtx2 = goodCv2.getContext('2d');
+    let lastGoodMean2 = null, fallbacks2 = 0;
+    clearShift();
+    rec.start(250);
+    const startedAt = performance.now();
+    const gotRt = await decodeAt(Array.from({ length:n }, (_, k) => t0 + (k + 0.5) / fps), async (srcCv, k) => {
+      renderFrame(ctx, ow, oh, win, currentShift(srcCv, true), srcCv);
+      const mean = exportFrameMean(cv);
+      if (isBlackExportFrame(mean, lastGoodMean2)) {
+        fallbacks2++;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        if (lastGoodMean2 != null) ctx.drawImage(goodCv2, 0, 0);
+        else { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, ow, oh); }
+      } else if (mean != null) {
+        lastGoodMean2 = mean;
+        goodCtx2.setTransform(1, 0, 0, 1, 0, 0); goodCtx2.drawImage(cv, 0, 0);
+      }
+      if ((!S.expSnapshot || S.expSnapshot.linesOn)) drawLinesWin(ctx, win, ow, true);
+      expProgress((k + 1) / n, `録画中（実時間で処理します）… ${k + 1} / ${n} フレーム`);
+      const waitMs = startedAt + (k + 1) * 1000 / fps - performance.now();
+      if (waitMs > 0) await sleep(waitMs);
+    });
+    if (gotRt < n) {      // 供給が止まった分も直前コマで埋めて、長さを保つ
+      for (let k = gotRt; k < n; k++) {
+        fallbacks2++;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        if (lastGoodMean2 != null) ctx.drawImage(goodCv2, 0, 0);
+        else { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, ow, oh); }
+        const waitMs = startedAt + (k + 1) * 1000 / fps - performance.now();
+        if (waitMs > 0) await sleep(waitMs);
+      }
+    }
+    if (rec.state !== 'inactive') rec.stop(); await stopped;
+    if (recErr) throw new Error('録画中にエラーが発生しました：' + ((recErr.error && recErr.error.message) || recErr.message || recErr));
+    if (!chunks.length) throw new Error('書き出した動画データが空でした');
+    const ext2 = mime.startsWith('video/mp4') ? 'mp4' : 'webm';
+    await deliver(new Blob(chunks, { type:mime.split(';')[0] }), ext2, ext2 === 'mp4' ? S.pickHandle : null,
+      fallbacks2 ? `取得できなかった ${fallbacks2} フレームは直前のコマで代用しました。` : '');
+    return;
+  }
   await seek(S.start, video);
   let startInfo = await framePresentedInfo(video, S.start + 0.5 / (S.fps || 30), 700, false);      // 開始フレームが実際に提示されてから録画を始める（シーク前の表示フレームが先頭に混入しないように）
   if (!startInfo.ok && startInfo.fired) { await seek(S.start, video); startInfo = await framePresentedInfo(video, S.start + 0.5 / (S.fps || 30), 1000, false); }

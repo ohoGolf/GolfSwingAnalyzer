@@ -106,10 +106,12 @@ def windows_bat_bytes(text):
     文字数とバイト数のずれで壊れることがある。日本語Windowsの
     既定コードページである cp932 で書くのが確実（2026-12-21
     「ファイルを配置できませんでした」報告への対処）。
-    なお exe\\start-relay.bat は埋め込んだ Python コードを
-    UTF-8 として取り出す作りのため UTF-8 のままで、
-    呼び出す側は cmd /c で別プロセスにしてコードページの
-    変更を持ち帰らない。
+    exe\\start-relay.bat も、バッチ部分（ヘッダー）は cp932 で
+    埋め込んだ Python コードだけ UTF-8（make-embedded.py 参照）。
+    以前は全体が UTF-8 で先頭で chcp 65001 していたが、cmd が
+    コードページ変更でバッチの読み取り位置を誤り、rem／echo 行の
+    途中からをコマンドとして実行して文字化けエラーになった
+    （2026-12-25 警告詳細の報告）。
     """
     return text.replace("\n", "\r\n").encode("cp932")
 
@@ -161,6 +163,8 @@ if /i not "%~1"=="/from-temp" (
 )
 set "INSTALL_DIR=%LOCALAPPDATA%\\GolfSwingAnalyzer-relay"
 set "KEEP_DIR=%USERPROFILE%\\Documents\\GolfSwingAnalyzer-recordings"
+set "WARN_LOG=%TEMP%\\GolfSwingAnalyzer-uninstaller-warnings.log"
+type nul > "%WARN_LOG%"
 echo GolfSwingAnalyzer 中継プログラム アンインストーラー（Windows）
 echo.
 echo 次のものを削除します。
@@ -180,7 +184,7 @@ if not exist "%INSTALL_DIR%" (
   echo ショートカットと登録だけを掃除します。
   goto remove_shortcuts
 )
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); try { $s = Invoke-RestMethod -Uri 'http://127.0.0.1:8765/status' -TimeoutSec 2; Write-Host ('relay version: ' + $s.version + ' phase: ' + $s.phase); exit 10 } catch { exit 0 }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); $found = $false; foreach ($p in 8765..8774) { try { $s = Invoke-RestMethod -Uri ('http://127.0.0.1:' + $p + '/status') -TimeoutSec 1; Write-Host ('relay port ' + $p + ' version: ' + $s.version + ' phase: ' + $s.phase); $found = $true } catch {} }; if ($found) { exit 10 }; exit 0" 2>>"%WARN_LOG%"
 if not errorlevel 10 goto relay_not_running
 echo 注意: 中継プログラムが起動中です。起動したままだと配置先を
 echo 削除できない場合があります。
@@ -189,9 +193,9 @@ set /p "ANSWER=中継プログラムを安全に終了させますか?（録画�
 if /i "%ANSWER%"=="n" goto relay_not_running
 if /i "%ANSWER%"=="no" goto relay_not_running
 echo 中継プログラムを終了しています。変換中の場合は終わるまで待ちます。
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); try { Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8765/shutdown' -Body '{}' -ContentType 'application/json' -TimeoutSec 5 | Out-Null } catch {}; $deadline = (Get-Date).AddSeconds(180); while ((Get-Date) -lt $deadline) { try { Invoke-RestMethod -Uri 'http://127.0.0.1:8765/status' -TimeoutSec 1 | Out-Null; Write-Host -NoNewline '.'; Start-Sleep -Milliseconds 500 } catch { Write-Host ''; exit 0 } }; Write-Host ''; exit 1"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); foreach ($p in 8765..8774) { try { Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:' + $p + '/shutdown') -Body '{}' -ContentType 'application/json' -TimeoutSec 5 | Out-Null } catch {} }; $deadline = (Get-Date).AddSeconds(180); while ((Get-Date) -lt $deadline) { $alive = $false; foreach ($p in 8765..8774) { try { Invoke-RestMethod -Uri ('http://127.0.0.1:' + $p + '/status') -TimeoutSec 1 | Out-Null; $alive = $true } catch {} }; if (-not $alive) { Write-Host ''; exit 0 }; Write-Host -NoNewline '.'; Start-Sleep -Milliseconds 500 }; Write-Host ''; exit 1" 2>>"%WARN_LOG%"
 set "SHUTDOWN_RESULT=%ERRORLEVEL%"
-if not "%SHUTDOWN_RESULT%"=="0" echo 中継プログラムを終了できませんでした。削除に失敗した場合は「すべて終了」で終了してから再実行してください。
+if not "%SHUTDOWN_RESULT%"=="0" echo 中継プログラムを終了できませんでした。削除に失敗した場合は「アプリ終了」で終了してから再実行してください。
 if "%SHUTDOWN_RESULT%"=="0" echo 中継プログラムが終了しました。
 echo.
 :relay_not_running
@@ -209,7 +213,7 @@ exit /b 1
 :keep_recordings
 if exist "%INSTALL_DIR%\\exe\\recordings" (
   if not exist "%KEEP_DIR%" mkdir "%KEEP_DIR%"
-  robocopy "%INSTALL_DIR%\\exe\\recordings" "%KEEP_DIR%" /E /XC /XN /XO /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+  robocopy "%INSTALL_DIR%\\exe\\recordings" "%KEEP_DIR%" /E /XC /XN /XO /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>>"%WARN_LOG%"
   if errorlevel 8 (
     echo 録画を移せなかったため、何も削除していません。
     pause
@@ -220,7 +224,7 @@ if exist "%INSTALL_DIR%\\exe\\recordings" (
 )
 :do_remove
 cd /d "%TEMP%"
-rmdir /s /q "%INSTALL_DIR%"
+rmdir /s /q "%INSTALL_DIR%" 2>>"%WARN_LOG%"
 if exist "%INSTALL_DIR%" (
   echo 配置先を削除できませんでした。中継プログラムが起動中の場合は
   echo 終了してから、もう一度実行してください。
@@ -228,10 +232,15 @@ if exist "%INSTALL_DIR%" (
   exit /b 1
 )
 :remove_shortcuts
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) { foreach ($n in @('GSwingAnalyzer.lnk', 'GolfSwingAnalyzer中継を起動.lnk', 'GolfSwingAnalyzer中継 アンインストール.lnk')) { $p = Join-Path $d $n; if (Test-Path $p) { Remove-Item $p -Force } } }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) { foreach ($n in @('GSwingAnalyzer.lnk', 'GolfSwingAnalyzer中継を起動.lnk', 'GolfSwingAnalyzer中継 アンインストール.lnk')) { $p = Join-Path $d $n; if (Test-Path $p) { Remove-Item $p -Force } } }" 2>>"%WARN_LOG%"
 reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /f >nul 2>nul
 echo.
 echo アンインストールが完了しました。
+set "WARN_SIZE=0"
+for %%F in ("%WARN_LOG%") do set "WARN_SIZE=%%~zF"
+if not "%WARN_SIZE%"=="0" echo 【警告・エラー詳細】処理中に次の表示がありました:
+if not "%WARN_SIZE%"=="0" type "%WARN_LOG%"
+if not "%WARN_SIZE%"=="0" echo 【ここまで】詳細ログ: %WARN_LOG%
 pause
 exit /b 0
 """
@@ -267,7 +276,7 @@ WIN_CLEAN_OLD_TOP = (
     '-ErrorAction Stop; '
     "Write-Host ('削除しました: ' + $p) } "
     "catch { Write-Host ('警告: 削除できませんでした: ' + $p + "
-    "' / ' + $_.Exception.Message) } } } }\""
+    "' / ' + $_.Exception.Message) } } } }\" 2>>\"%WARN_LOG%\""
 )
 WIN_VERIFY_OLD_TOP = (
     'powershell -NoProfile -ExecutionPolicy Bypass -Command '
@@ -279,7 +288,7 @@ WIN_VERIFY_OLD_TOP = (
     + _WIN_OLD_TOP_FILTER
     + ' }) } }; foreach ($x in $left) { '
     "Write-Host ('残っています: ' + $x.FullName) }; "
-    'if ($left.Count -gt 0) { exit 10 }; exit 0"'
+    'if ($left.Count -gt 0) { exit 10 }; exit 0" 2>>"%WARN_LOG%"'
 )
 
 
@@ -305,16 +314,20 @@ rem 中継プログラムが起動中の場合は、安全に終了させてか�
 rem （起動したままだと配置先の python.exe / ffmpeg.exe が使用中で
 rem   配置に失敗するため。2026-12-21 報告への対処）。
 rem 失敗した場合は理由と詳細ログを表示し、ウインドウを閉じません。
-rem 確認なしで進める場合: インストーラー.bat /y
+rem 確認は聞かず、ダブルクリックしたら即インストールする（2026-12-24 依頼）。
+rem 旧来の /y・--yes 引数は互換のため受け付けるが、無くても同じ。
 setlocal EnableExtensions
-set "ASSUME_YES=0"
-if /i "%~1"=="/y" set "ASSUME_YES=1"
-if /i "%~1"=="--yes" set "ASSUME_YES=1"
 set "SOURCE_DIR=%~dp0"
 if "%SOURCE_DIR:~-1%"=="\\" set "SOURCE_DIR=%SOURCE_DIR:~0,-1%"
 set "INSTALL_DIR=%LOCALAPPDATA%\\GolfSwingAnalyzer-relay"
 set "LINKNAME=GSwingAnalyzer.lnk"
 set "LOG_FILE=%TEMP%\\GolfSwingAnalyzer-installer.log"
+set "WARN_LOG=%TEMP%\\GolfSwingAnalyzer-installer-warnings.log"
+set "WARN_SHOWN=0"
+rem PowerShell のエラーは赤文字で出て、正常終了でウインドウが閉じると
+rem 読めない（2026-12-25 報告）。標準エラーは警告ログへ集め、
+rem 最後に通常の文字で表示して、読めるまでウインドウを残す。
+type nul > "%WARN_LOG%"
 set "FAIL_STEP="
 set "FAIL_CODE="
 echo ============================================================
@@ -328,8 +341,8 @@ echo 更新の場合は、旧版HTMLと exe 内の不要ファイルを削除し
 echo Python と ffmpeg は同梱されているため、別途インストールは不要です。
 if /i "%SOURCE_DIR%"=="%INSTALL_DIR%" echo 注意: 配置先の中のインストーラーを実行しています。新しい版へ更新する場合は、新しいZIPを展開したフォルダーのインストーラー（版表示が新しいもの）を実行してください。
 echo.
-rem 配置先の一番上の旧起動ファイル等は、インストール確認の前に消す。
-rem 確認で中止した場合や途中で失敗した場合でも残らないようにするため
+rem 配置先の一番上の旧起動ファイル等は、配置を始める前に消す。
+rem 途中で失敗した場合でも残らないようにするため
 rem （2026-12-21 21:58 再々報告への対処）。ZIP展開フォルダーは触らない。
 echo 【配置先の旧ファイル削除】%INSTALL_DIR% の一番上を確認しています。
 __WIN_CLEAN_OLD_TOP__
@@ -340,12 +353,6 @@ if not exist "%SOURCE_DIR%\\exe\\start-relay.bat" (
   pause
   exit /b 1
 )
-if "%ASSUME_YES%"=="1" goto confirmed
-set "ANSWER="
-set /p "ANSWER=この内容でインストールしますか? [Y/n] "
-if /i "%ANSWER%"=="n" goto declined
-if /i "%ANSWER%"=="no" goto declined
-:confirmed
 rem 配置を始める前に、配置先の旧起動ファイル等を先に消しておく。
 rem 配置の途中で失敗・終了すると後半の削除まで届かず残るため
 rem （2026-12-21 21:48 再報告への対処）。ZIP展開フォルダーは触らない。
@@ -365,29 +372,23 @@ rem 中継プログラムが起動中か確認する。起動したままだと�
 rem python.exe / ffmpeg.exe が使用中で配置に失敗する
 rem （2026-12-21「ファイルを配置できませんでした」報告）。
 rem 安全に終了させる場合は、録画中なら停止・変換してから終了する
-rem （中継プログラムの「すべて終了」と同じ処理）。
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); try { $s = Invoke-RestMethod -Uri 'http://127.0.0.1:8765/status' -TimeoutSec 2; Write-Host ('relay version: ' + $s.version + ' phase: ' + $s.phase); exit 10 } catch { exit 0 }"
+rem （中継プログラムの「アプリ終了」と同じ処理）。
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); $found = $false; foreach ($p in 8765..8774) { try { $s = Invoke-RestMethod -Uri ('http://127.0.0.1:' + $p + '/status') -TimeoutSec 1; Write-Host ('relay port ' + $p + ' version: ' + $s.version + ' phase: ' + $s.phase); $found = $true } catch {} }; if ($found) { exit 10 }; exit 0" 2>>"%WARN_LOG%"
 set "RELAY_RUNNING=%ERRORLEVEL%"
 if not "%RELAY_RUNNING%"=="10" goto relay_not_running
 echo.
 echo 中継プログラムが起動中です。このままでは配置先のファイルが
 echo 使用中で、配置に失敗する場合があります。
-echo 安全に終了させてから配置できます。
+echo 確認は聞かず、安全に終了させてから配置します。
 echo （録画中なら停止・変換してから終了します）
-if "%ASSUME_YES%"=="1" goto stop_relay
-set "ANSWER="
-set /p "ANSWER=中継プログラムを安全に終了させて、インストールを続けますか? [Y/n] "
-if /i "%ANSWER%"=="n" goto relay_still_running
-if /i "%ANSWER%"=="no" goto relay_still_running
-:stop_relay
 echo 中継プログラムを終了しています。変換中の場合は終わるまで待ちます。
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); try { Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8765/shutdown' -Body '{}' -ContentType 'application/json' -TimeoutSec 5 | Out-Null } catch {}; $deadline = (Get-Date).AddSeconds(180); while ((Get-Date) -lt $deadline) { try { Invoke-RestMethod -Uri 'http://127.0.0.1:8765/status' -TimeoutSec 1 | Out-Null; Write-Host -NoNewline '.'; Start-Sleep -Milliseconds 500 } catch { Write-Host ''; exit 0 } }; Write-Host ''; exit 1"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); foreach ($p in 8765..8774) { try { Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:' + $p + '/shutdown') -Body '{}' -ContentType 'application/json' -TimeoutSec 5 | Out-Null } catch {} }; $deadline = (Get-Date).AddSeconds(180); while ((Get-Date) -lt $deadline) { $alive = $false; foreach ($p in 8765..8774) { try { Invoke-RestMethod -Uri ('http://127.0.0.1:' + $p + '/status') -TimeoutSec 1 | Out-Null; $alive = $true } catch {} }; if (-not $alive) { Write-Host ''; exit 0 }; Write-Host -NoNewline '.'; Start-Sleep -Milliseconds 500 }; Write-Host ''; exit 1" 2>>"%WARN_LOG%"
 if errorlevel 1 goto relay_still_running
 echo 中継プログラムが終了しました。
 :relay_not_running
 rem ポートに応答しなくても、配置先の実行ファイルが使用中なら
 rem 配置に失敗するため、配置先から起動中のプロセスも確認する
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); $p = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.ToLower().StartsWith($env:INSTALL_DIR.ToLower()) }; if ($p) { $p | ForEach-Object { Write-Host ('running: ' + $_.Name + ' PID ' + $_.ProcessId) }; exit 10 }; exit 0"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); $p = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.ToLower().StartsWith($env:INSTALL_DIR.ToLower()) }; if ($p) { $p | ForEach-Object { Write-Host ('running: ' + $_.Name + ' PID ' + $_.ProcessId) }; exit 10 }; exit 0" 2>>"%WARN_LOG%"
 if errorlevel 10 goto install_dir_in_use
 if not exist "%INSTALL_DIR%\\exe\\recordings" mkdir "%INSTALL_DIR%\\exe\\recordings"
 if not exist "%INSTALL_DIR%\\exe\\recordings" (
@@ -406,7 +407,7 @@ rem 作業が進んでいることが分かるようにする（2026-12-21 依�
 rem 点はASCIIの '.' だけを使い、932でも文字化けしない。
 rem 進行率は配置先の容量が配置元へ近づく割合からの概算。
 echo 配置しています。点が増えている間は作業が進んでいます。
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); $src=$env:SOURCE_DIR+'\\exe'; $dst=$env:INSTALL_DIR+'\\exe'; $total=(Get-ChildItem -LiteralPath $src -Recurse -File | Where-Object { $_.FullName -notlike ($src+'\\recordings\\*') } | Measure-Object Length -Sum).Sum; if (-not $total) { $total=1 }; $initial=0; if (Test-Path -LiteralPath $dst) { $initial=(Get-ChildItem -LiteralPath $dst -Recurse -File | Where-Object { $_.FullName -notlike ($dst+'\\recordings\\*') } | Measure-Object Length -Sum).Sum; if (-not $initial) { $initial=0 } }; $q=[char]34; $a=$q+$src+$q+' '+$q+$dst+$q+' /E /PURGE /XD recordings '+$q+$src+'\\recordings'+$q+' '+$q+$dst+'\\recordings'+$q+' /R:3 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:'+$q+$env:LOG_FILE+$q; $p=Start-Process -FilePath 'robocopy.exe' -ArgumentList $a -NoNewWindow -PassThru; $dots=''; while (-not $p.HasExited) { $dots=$dots+'.'; $cur=0; if (Test-Path -LiteralPath $dst) { $cur=(Get-ChildItem -LiteralPath $dst -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike ($dst+'\\recordings\\*') } | Measure-Object Length -Sum).Sum; if (-not $cur) { $cur=0 } }; if ($total -gt $initial) { $pct=[int](($cur-$initial)*100/($total-$initial)) } else { $pct=[int]($cur*100/$total) }; if ($pct -gt 99) { $pct=99 }; if ($pct -lt 0) { $pct=0 }; Write-Host -NoNewline ('`r配置中 '+$dots+' 約'+$pct+'%%   '); Start-Sleep -Seconds 1; $p.Refresh() }; Write-Host ('`r配置中 '+$dots+' 100%% 完了   '); exit $p.ExitCode"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); $src=$env:SOURCE_DIR+'\\exe'; $dst=$env:INSTALL_DIR+'\\exe'; $total=(Get-ChildItem -LiteralPath $src -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike ($src+'\\recordings\\*') } | Measure-Object Length -Sum).Sum; if (-not $total) { $total=1 }; $initial=0; if (Test-Path -LiteralPath $dst) { $initial=(Get-ChildItem -LiteralPath $dst -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike ($dst+'\\recordings\\*') } | Measure-Object Length -Sum).Sum; if (-not $initial) { $initial=0 } }; $q=[char]34; $a=$q+$src+$q+' '+$q+$dst+$q+' /E /PURGE /XD recordings '+$q+$src+'\\recordings'+$q+' '+$q+$dst+'\\recordings'+$q+' /R:3 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:'+$q+$env:LOG_FILE+$q; $p=Start-Process -FilePath 'robocopy.exe' -ArgumentList $a -NoNewWindow -PassThru; $dots=''; while (-not $p.HasExited) { $dots=$dots+'.'; $cur=0; if (Test-Path -LiteralPath $dst) { $cur=(Get-ChildItem -LiteralPath $dst -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike ($dst+'\\recordings\\*') } | Measure-Object Length -Sum).Sum; if (-not $cur) { $cur=0 } }; if ($total -gt $initial) { $pct=[int](($cur-$initial)*100/($total-$initial)) } else { $pct=[int]($cur*100/$total) }; if ($pct -gt 99) { $pct=99 }; if ($pct -lt 0) { $pct=0 }; Write-Host -NoNewline ('`r配置中 '+$dots+' 約'+$pct+'%%   '); Start-Sleep -Seconds 1; $p.Refresh() }; Write-Host ('`r配置中 '+$dots+' 100%% 完了   '); exit $p.ExitCode" 2>>"%WARN_LOG%"
 set "RC=%ERRORLEVEL%"
 if %RC% GEQ 8 (
   set "FAIL_STEP=exe一式の配置"
@@ -415,7 +416,7 @@ if %RC% GEQ 8 (
 )
 rem 配置元側で録画していた分は、配置先の既存ファイルを上書きせずに移す
 rem （/XC /XN /XO で配置先に既にあるものは触らず、新規分だけコピー）
-if exist "%SOURCE_DIR%\\exe\\recordings" powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); $q=[char]34; $a=$q+$env:SOURCE_DIR+'\\exe\\recordings'+$q+' '+$q+$env:INSTALL_DIR+'\\exe\\recordings'+$q+' /E /XC /XN /XO /R:3 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:'+$q+$env:LOG_FILE+$q; Write-Host -NoNewline '録画を移しています '; $p=Start-Process -FilePath 'robocopy.exe' -ArgumentList $a -NoNewWindow -PassThru; while (-not $p.HasExited) { Write-Host -NoNewline '.'; Start-Sleep -Milliseconds 500; $p.Refresh() }; Write-Host ' 完了'; exit $p.ExitCode"
+if exist "%SOURCE_DIR%\\exe\\recordings" powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); $q=[char]34; $a=$q+$env:SOURCE_DIR+'\\exe\\recordings'+$q+' '+$q+$env:INSTALL_DIR+'\\exe\\recordings'+$q+' /E /XC /XN /XO /R:3 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:'+$q+$env:LOG_FILE+$q; Write-Host -NoNewline '録画を移しています '; $p=Start-Process -FilePath 'robocopy.exe' -ArgumentList $a -NoNewWindow -PassThru; while (-not $p.HasExited) { Write-Host -NoNewline '.'; Start-Sleep -Milliseconds 500; $p.Refresh() }; Write-Host ' 完了'; exit $p.ExitCode" 2>>"%WARN_LOG%"
 set "RC=%ERRORLEVEL%"
 if %RC% GEQ 8 (
   set "FAIL_STEP=録画の配置先への移動"
@@ -424,7 +425,7 @@ if %RC% GEQ 8 (
 )
 rem 旧版HTMLを削除してから新版HTMLを置く（新版と同じ名前は消さない）
 for %%F in ("%INSTALL_DIR%\\GolfSwingAnalyzer.*withRelay.html") do if /i not "%%~nxF"=="%NEW_HTML_NAME%" del /q "%%~F" >nul 2>nul
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); $q=[char]34; $a='/c copy /y '+$q+$env:SOURCE_DIR+'\\'+$env:NEW_HTML_NAME+$q+' '+$q+$env:INSTALL_DIR+'\\'+$q+' >nul'; Write-Host -NoNewline '本体HTMLを配置しています '; $p=Start-Process -FilePath 'cmd.exe' -ArgumentList $a -NoNewWindow -PassThru; while (-not $p.HasExited) { Write-Host -NoNewline '.'; Start-Sleep -Milliseconds 500; $p.Refresh() }; Write-Host ' 完了'; exit $p.ExitCode"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); $q=[char]34; $a='/c copy /y '+$q+$env:SOURCE_DIR+'\\'+$env:NEW_HTML_NAME+$q+' '+$q+$env:INSTALL_DIR+'\\'+$q+' >nul'; Write-Host -NoNewline '本体HTMLを配置しています '; $p=Start-Process -FilePath 'cmd.exe' -ArgumentList $a -NoNewWindow -PassThru; while (-not $p.HasExited) { Write-Host -NoNewline '.'; Start-Sleep -Milliseconds 500; $p.Refresh() }; Write-Host ' 完了'; exit $p.ExitCode" 2>>"%WARN_LOG%"
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
   set "FAIL_STEP=本体HTMLの配置"
@@ -439,6 +440,7 @@ if not exist "%INSTALL_DIR%\\%NEW_HTML_NAME%" (
 set "OLD_HTML_LEFT=0"
 for %%F in ("%INSTALL_DIR%\\GolfSwingAnalyzer.*withRelay.html") do if /i not "%%~nxF"=="%NEW_HTML_NAME%" set "OLD_HTML_LEFT=1"
 if "%OLD_HTML_LEFT%"=="1" echo 警告: 旧版HTMLを削除できませんでした。配置先の GolfSwingAnalyzer.*withRelay.html を確認してください。
+if "%OLD_HTML_LEFT%"=="1" set "WARN_SHOWN=1"
 rem インストーラーとアンインストーラーだけを配置先の一番上へ置く。
 rem 起動ファイルとデスクトップ作成ファイルは、配置先にも
 rem ZIP展開直後の一番上にも置かない（2026-12-21 依頼）。
@@ -476,8 +478,8 @@ set "ICON=%INSTALL_DIR%\\exe\\GSwingAnalyzer-__RELAY_VERSION__.ico"
 if not exist "%ICON%" set "ICON=%INSTALL_DIR%\\exe\\start-relay.ico"
 echo ショートカットのアイコン: %ICON%
 rem 旧名のショートカットを掃除する（2026-12-22 依頼で「GSwingAnalyzer」に変更）
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) { $p = Join-Path $d 'GolfSwingAnalyzer中継を起動.lnk'; if (Test-Path $p) { Remove-Item $p -Force; Write-Host ('旧名のショートカットを削除しました: ' + $p) } }"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); $ws = New-Object -ComObject WScript.Shell; $ok = $true; foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) { $p = Join-Path $d $env:LINKNAME; if (Test-Path $p) { Remove-Item $p -Force }; $s = $ws.CreateShortcut($p); $s.TargetPath = $env:TARGET; $s.WorkingDirectory = $env:WORKDIR; if (Test-Path $env:ICON) { $s.IconLocation = $env:ICON + ',0' }; $s.Description = 'GolfSwingAnalyzer relay (start-relay)'; $s.Save(); if (Test-Path $p) { Write-Host ('shortcut: ' + $p) } else { $ok = $false } }; if ($ok) { exit 0 } else { exit 1 }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) { $p = Join-Path $d 'GolfSwingAnalyzer中継を起動.lnk'; if (Test-Path $p) { Remove-Item $p -Force; Write-Host ('旧名のショートカットを削除しました: ' + $p) } }" 2>>"%WARN_LOG%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); $ws = New-Object -ComObject WScript.Shell; $ok = $true; foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) { $p = Join-Path $d $env:LINKNAME; if (Test-Path $p) { Remove-Item $p -Force }; $s = $ws.CreateShortcut($p); $s.TargetPath = $env:TARGET; $s.WorkingDirectory = $env:WORKDIR; if (Test-Path $env:ICON) { $s.IconLocation = $env:ICON + ',0' }; $s.Description = 'GolfSwingAnalyzer relay (start-relay)'; $s.Save(); if (Test-Path $p) { Write-Host ('shortcut: ' + $p) } else { $ok = $false } }; if ($ok) { exit 0 } else { exit 1 }" 2>>"%WARN_LOG%"
 set "SHORTCUT_RESULT=%ERRORLEVEL%"
 if not "%SHORTCUT_RESULT%"=="0" echo 警告: ショートカットを作成できませんでした。上の表示が理由です。配置先の exe\\start-relay.bat から起動してください。
 if "%SHORTCUT_RESULT%"=="0" echo デスクトップとスタートメニューにショートカットを作成しました。
@@ -485,54 +487,60 @@ rem アンインストーラーは配置先の一番上に置かれている
 rem （配置元から複製済み）。スタートメニューにも削除用ショートカットを作り、
 rem Windowsの「インストールされているアプリ」へ登録する
 set "UNINSTALLER=%INSTALL_DIR%\\アンインストーラー.bat"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); $ws = New-Object -ComObject WScript.Shell; $d = [Environment]::GetFolderPath('Programs'); $p = Join-Path $d 'GolfSwingAnalyzer中継 アンインストール.lnk'; if (Test-Path $p) { Remove-Item $p -Force }; $s = $ws.CreateShortcut($p); $s.TargetPath = $env:UNINSTALLER; $s.WorkingDirectory = $env:INSTALL_DIR; if (Test-Path $env:ICON) { $s.IconLocation = $env:ICON + ',0' }; $s.Description = 'Uninstall GolfSwingAnalyzer relay'; $s.Save(); if (Test-Path $p) { exit 0 } else { exit 1 }"
-if errorlevel 1 echo 警告: スタートメニューのアンインストール用ショートカットを作成できませんでした。
-rem アイコンキャッシュに古い絵柄が残らないよう、シェルへ変更を通知する
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); try { Add-Type -Namespace GSA -Name Shell -MemberDefinition '[DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int e, int f, IntPtr a, IntPtr b);'; [GSA.Shell]::SHChangeNotify(0x08000000, 0x2000, [IntPtr]::Zero, [IntPtr]::Zero) } catch { }"
-if exist "%SystemRoot%\\System32\\ie4uinit.exe" "%SystemRoot%\\System32\\ie4uinit.exe" -show
-reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /v DisplayName /t REG_SZ /d "GolfSwingAnalyzer 中継プログラム" /f >nul
-reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /v DisplayVersion /t REG_SZ /d "__RELAY_VERSION__" /f >nul
-reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /v InstallLocation /t REG_SZ /d "%INSTALL_DIR%" /f >nul
-reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /v DisplayIcon /t REG_SZ /d "%ICON%,0" /f >nul
-reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /v UninstallString /t REG_SZ /d "\\"%INSTALL_DIR%\\アンインストーラー.bat\\"" /f >nul
-reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /v NoModify /t REG_DWORD /d 1 /f >nul
-reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /v NoRepair /t REG_DWORD /d 1 /f >nul
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); $ws = New-Object -ComObject WScript.Shell; $d = [Environment]::GetFolderPath('Programs'); $p = Join-Path $d 'GolfSwingAnalyzer中継 アンインストール.lnk'; if (Test-Path $p) { Remove-Item $p -Force }; $s = $ws.CreateShortcut($p); $s.TargetPath = $env:UNINSTALLER; $s.WorkingDirectory = $env:INSTALL_DIR; if (Test-Path $env:ICON) { $s.IconLocation = $env:ICON + ',0' }; $s.Description = 'Uninstall GolfSwingAnalyzer relay'; $s.Save(); if (Test-Path $p) { exit 0 } else { exit 1 }" 2>>"%WARN_LOG%"
+set "UNINST_LINK_WARN=0"
+if errorlevel 1 set "UNINST_LINK_WARN=1"
+if "%UNINST_LINK_WARN%"=="1" set "WARN_SHOWN=1"
+if "%UNINST_LINK_WARN%"=="1" echo 警告: スタートメニューのアンインストール用ショートカットを作成できませんでした。
+rem アイコンキャッシュに古い絵柄が残らないよう、シェルへ変更を通知する。
+rem DllImport の引用符は [char]34 で作る。-Command "..." の中に
+rem 二重引用符を直接書くと、生成時のエスケープが消えて
+rem [DllImport(shell32.dll)] になり、Add-Type が
+rem 「名前 'shell32' は現在のコンテキスト内に存在しません」で失敗する
+rem （2026-12-25 警告詳細の報告）。
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932); try { Add-Type -Namespace GSA -Name Shell -MemberDefinition ('[DllImport(' + [char]34 + 'shell32.dll' + [char]34 + ')] public static extern void SHChangeNotify(int e, int f, IntPtr a, IntPtr b);'); [GSA.Shell]::SHChangeNotify(0x08000000, 0x2000, [IntPtr]::Zero, [IntPtr]::Zero) } catch { }" 2>>"%WARN_LOG%"
+if exist "%SystemRoot%\\System32\\ie4uinit.exe" "%SystemRoot%\\System32\\ie4uinit.exe" -show >nul 2>nul
+reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /v DisplayName /t REG_SZ /d "GolfSwingAnalyzer 中継プログラム" /f >nul 2>>"%WARN_LOG%"
+reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /v DisplayVersion /t REG_SZ /d "__RELAY_VERSION__" /f >nul 2>>"%WARN_LOG%"
+reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /v InstallLocation /t REG_SZ /d "%INSTALL_DIR%" /f >nul 2>>"%WARN_LOG%"
+reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /v DisplayIcon /t REG_SZ /d "%ICON%,0" /f >nul 2>>"%WARN_LOG%"
+reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /v UninstallString /t REG_SZ /d "\\"%INSTALL_DIR%\\アンインストーラー.bat\\"" /f >nul 2>>"%WARN_LOG%"
+reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /v NoModify /t REG_DWORD /d 1 /f >nul 2>>"%WARN_LOG%"
+reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GolfSwingAnalyzerRelay" /v NoRepair /t REG_DWORD /d 1 /f >nul 2>>"%WARN_LOG%"
 echo 削除する場合は、配置先の「アンインストーラー.bat」、スタートメニューの
 echo 「GolfSwingAnalyzer中継 アンインストール」、またはWindowsの
 echo 「インストールされているアプリ」から行えます。
 echo.
 echo 同梱ファイル（Python と ffmpeg）を確認します。
-rem start-relay.bat は chcp 65001 でコンソールのコードページを変える。
-rem コードページはコンソール全体の属性で、別プロセスで呼んでも
-rem 戻らないため、戻った直後に 932 へ戻してから表示する
-rem （戻さないと以降の日本語表示が文字化けする）。
-cmd /c ""%INSTALL_DIR%\\exe\\start-relay.bat" --setup"
+rem start-relay.bat --setup はコードページを変えない（cp932 のまま）。
+rem 念のため、戻った直後に 932 へ戻してから表示する
+rem （旧版が残っていた場合の文字化け防止）。
+cmd /c ""%INSTALL_DIR%\\exe\\start-relay.bat" --setup" 2>>"%WARN_LOG%"
 set "TOOLS_RESULT=%ERRORLEVEL%"
 chcp 932 >nul
 echo.
 if "%TOOLS_RESULT%"=="0" echo インストールが完了しました。
 if not "%TOOLS_RESULT%"=="0" echo 配置は完了しましたが、同梱ファイルの確認で不足がありました。一式を展開し直してください。
+if not "%TOOLS_RESULT%"=="0" set "WARN_SHOWN=1"
 echo 次回からはデスクトップの「GSwingAnalyzer」ショートカットをダブルクリックすると起動できます。
 echo.
 if not "%SHORTCUT_RESULT%"=="0" echo ショートカット作成の警告を確認してください。何かキーを押すと続けます。
 if not "%SHORTCUT_RESULT%"=="0" pause >nul
 if "%OLD_TOP_LEFT%"=="1" echo 【警告】配置先に旧版の起動ファイル等が残っています。上の表示を確認してください。何かキーを押すと続けます。
 if "%OLD_TOP_LEFT%"=="1" pause >nul
+call :show_warnings
 rem インストーラーの最後に起動するかどうかは聞かない（2026-12-22 依頼）。
 rem 起動はデスクトップの「GSwingAnalyzer」ショートカットから行う。
 echo 終了します。
 exit /b 0
-:declined
-echo インストールを行いませんでした（配置先の旧起動ファイル等の削除を除く）。
-pause
-exit /b 1
 :relay_still_running
 echo.
 echo 中継プログラムが起動中のため、インストールを行いませんでした。
 echo 配置は行っていません（配置先の旧起動ファイル等の削除を除く）。
-echo GolfSwingAnalyzer の「すべて終了」で中継プログラムを終了してから、
+echo GolfSwingAnalyzer の「アプリ終了」で中継プログラムを終了してから、
 echo このインストーラーをもう一度ダブルクリックしてください。
 echo このウインドウは閉じずに残しています。
+call :show_warnings
 pause
 exit /b 1
 :install_dir_in_use
@@ -542,6 +550,7 @@ echo 配置は行っていません（配置先の旧起動ファイル等の削
 echo 上に表示されたプログラム（中継プログラムの python.exe 等）を
 echo 終了してから、このインストーラーをもう一度ダブルクリックしてください。
 echo このウインドウは閉じずに残しています。
+call :show_warnings
 pause
 exit /b 1
 :copy_failed
@@ -549,22 +558,37 @@ chcp 932 >nul
 echo.
 echo ファイルを配置できませんでした。
 if defined FAIL_STEP echo 失敗した処理: %FAIL_STEP%（終了コード %FAIL_CODE%）
-echo 中継プログラムが起動中の場合は、「すべて終了」で終了してから再実行してください。
+echo 中継プログラムが起動中の場合は、「アプリ終了」で終了してから再実行してください。
 echo 詳細ログ: %LOG_FILE%
 echo ---- 詳細ログ ----
 if exist "%LOG_FILE%" type "%LOG_FILE%"
 echo ---- ここまで ----
 echo このウインドウは閉じずに残しています。上の表示が理由です。
+call :show_warnings
 pause
 exit /b 1
 :source_incomplete
 echo 配置元の一式がそろっていません。配置は行っていません（配置先の旧起動ファイル等の削除を除く）。
 echo 新しいZIPを新しい空のフォルダーへ展開し直してから実行してください。
+call :show_warnings
 pause
 exit /b 1
 :pick_new_html
 rem 配置元に複数ある場合は、名前（版）が一番新しいHTMLを新版とする
 if "%~1" GTR "%NEW_HTML_NAME%" set "NEW_HTML_NAME=%~1"
+exit /b
+:show_warnings
+rem 警告・エラー詳細ログがあれば通常の文字で表示し、読めるまで残す
+set "WARN_SIZE=0"
+for %%F in ("%WARN_LOG%") do set "WARN_SIZE=%%~zF"
+if not "%WARN_SIZE%"=="0" echo.
+if not "%WARN_SIZE%"=="0" echo 【警告・エラー詳細】処理中に次の表示がありました:
+if not "%WARN_SIZE%"=="0" type "%WARN_LOG%"
+if not "%WARN_SIZE%"=="0" echo 【ここまで】詳細ログ: %WARN_LOG%
+if not "%WARN_SIZE%"=="0" echo 上の表示を確認してください。何かキーを押すと続けます。
+if not "%WARN_SIZE%"=="0" pause >nul
+if "%WARN_SIZE%"=="0" if "%WARN_SHOWN%"=="1" echo 上の警告を確認してください。何かキーを押すと続けます。
+if "%WARN_SIZE%"=="0" if "%WARN_SHOWN%"=="1" pause >nul
 exit /b
 """.replace("__RELAY_VERSION__", relay_version()) \
         .replace("__WIN_CLEAN_OLD_TOP__", WIN_CLEAN_OLD_TOP) \
@@ -713,6 +737,37 @@ gsa_close_terminal() {
         done
     ' sh "$GSA_TTY" "$GSA_TERM_APP" "$gsa_win_id" </dev/null >/dev/null 2>&1 &
 }
+# 警告・エラー（標準エラー）はログへ集め、最後に通常の文字で表示して
+# 読めるまでターミナルを残す（2026-12-25 報告。赤文字の警告が
+# ウインドウと一緒に消えて読めなかった）。
+GSA_WARN_LOG="${TMPDIR:-/tmp}/GolfSwingAnalyzer-installer-warnings.log"
+GSA_WARN_SHOWN=0
+GSA_WARN_SHOWN_SIZE=-1
+gsa_warn_log_init() {
+    : > "$GSA_WARN_LOG" 2>/dev/null || GSA_WARN_LOG=/dev/null
+}
+gsa_has_warnings() {
+    [ "$GSA_WARN_SHOWN" = "1" ] && return 0
+    [ -s "$GSA_WARN_LOG" ]
+}
+gsa_show_warnings() {
+    # 警告があれば表示して Enter 待ちし 0、無ければ 1 を返す。
+    gsa_has_warnings || return 1
+    echo ""
+    echo "【警告・エラー詳細】処理中に次の表示がありました:"
+    if [ -s "$GSA_WARN_LOG" ]; then
+        gsa_warn_size=$(wc -c < "$GSA_WARN_LOG" | tr -d ' ')
+        if [ "$gsa_warn_size" != "$GSA_WARN_SHOWN_SIZE" ]; then
+            cat "$GSA_WARN_LOG"
+            GSA_WARN_SHOWN_SIZE="$gsa_warn_size"
+        fi
+        echo "【ここまで】詳細ログ: $GSA_WARN_LOG"
+    fi
+    if [ "${ASSUME_YES:-0}" != "1" ] && [ "${GSA_KEEP_TERMINAL:-0}" != "1" ]; then
+        read -r -p "上の表示を確認してください。Enter キーを押すと閉じます。"
+    fi
+    return 0
+}
 gsa_pause_on_error() {
     gsa_rc=$?
     if [ "$gsa_rc" -ne 0 ] && [ "${GSA_USER_CANCEL:-0}" = "1" ]; then
@@ -720,8 +775,12 @@ gsa_pause_on_error() {
         return 0
     fi
     if [ "$gsa_rc" -ne 0 ] && [ "${ASSUME_YES:-0}" != "1" ] && [ "${GSA_KEEP_TERMINAL:-0}" != "1" ]; then
-        echo ""
-        read -r -p "エラーで終了しました。Enter キーを押すと閉じます。"
+        if ! gsa_show_warnings; then
+            echo ""
+            read -r -p "エラーで終了しました。Enter キーを押すと閉じます。"
+        fi
+    elif [ "$gsa_rc" -ne 0 ]; then
+        gsa_show_warnings || true
     fi
 }
 trap gsa_pause_on_error EXIT
@@ -777,7 +836,9 @@ fi
 # デスクトップに起動アイコンを作成します。
 # 更新時は旧版HTMLと exe 内の不要ファイルを削除しますが、録画は残します。
 # Python と ffmpeg は同梱されているため、別途インストールは不要です。
-# 確認なしで進める場合: ./インストーラー.command --yes
+# 確認は聞かず、ダブルクリックしたら即インストールする（2026-12-24 依頼）。
+# 旧来の --yes / -y 引数は互換のため受け付けるが、無くても同じ。
+# ASSUME_YES はエラー時のEnter待ちを省く指定としてだけ残す。
 ASSUME_YES=0
 for arg in "$@"; do
     case "$arg" in
@@ -785,22 +846,14 @@ for arg in "$@"; do
         *) echo "不明なオプションです: $arg"; exit 1 ;;
     esac
 done
-confirm() {
-    if [ "$ASSUME_YES" -eq 1 ]; then return 0; fi
-    printf '%s [Y/n] ' "$1"
-    read -r answer || return 1
-    case "$answer" in
-        ""|[Yy]|[Yy][Ee][Ss]) return 0 ;;
-        *) return 1 ;;
-    esac
-}
+gsa_warn_log_init
 # 時間のかかる処理の間、点を表示し続けて作業が進んでいることが
 # 分かるようにする（2026-12-21 依頼）。点はASCIIの '.' だけ。
 run_with_dots() {
     label="$1"
     shift
     printf '%s ' "$label"
-    "$@" &
+    "$@" 2>>"$GSA_WARN_LOG" &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
         printf '.'
@@ -809,6 +862,12 @@ run_with_dots() {
     wait "$pid"
     rc=$?
     printf ' 完了\n'
+    if [ "$rc" -ne 0 ] && [ -s "$GSA_WARN_LOG" ]; then
+        echo "【警告・エラー詳細】"
+        cat "$GSA_WARN_LOG"
+        GSA_WARN_SHOWN_SIZE=$(wc -c < "$GSA_WARN_LOG" | tr -d ' ')
+        echo "【ここまで】詳細ログ: $GSA_WARN_LOG"
+    fi
     return $rc
 }
 # 配置（rsync）は点に加えて進行率（約%）も表示する。
@@ -831,7 +890,7 @@ run_rsync_with_percent() {
             initial_kb=$((initial_kb - rec_kb))
         fi
     fi
-    "$@" &
+    "$@" 2>>"$GSA_WARN_LOG" &
     pid=$!
     dots=""
     while kill -0 "$pid" 2>/dev/null; do
@@ -862,11 +921,17 @@ run_rsync_with_percent() {
         printf '\r配置中 %s 100%% 完了   \n' "$dots"
     else
         printf '\n'
+        if [ -s "$GSA_WARN_LOG" ]; then
+            echo "【警告・エラー詳細】"
+            cat "$GSA_WARN_LOG"
+            GSA_WARN_SHOWN_SIZE=$(wc -c < "$GSA_WARN_LOG" | tr -d ' ')
+            echo "【ここまで】詳細ログ: $GSA_WARN_LOG"
+        fi
     fi
     return $rc
 }
 # 配置先の一番上に旧版が置いた起動ファイルとデスクトップ作成ファイルを消す。
-# 削除は配置の後半だけでなく、インストール確認の直後にも行う。配置の途中で
+# 削除は配置の後半だけでなく、配置を始める前にも行う。配置の途中で
 # 失敗・終了すると後半の削除まで届かず、旧ファイルが残るため
 # （2026-12-21 21:48「まだ配置先の一番上に残っています」再報告への対処）。
 # 濁点を含まない名前の一部で照合し、.command / .app / エイリアス等
@@ -889,6 +954,7 @@ clean_old_top() {
             echo "削除しました: $f"
         else
             echo "警告: 削除できませんでした: $f"
+            echo "警告: 削除できませんでした: $f" >> "$GSA_WARN_LOG"
         fi
     done
 }
@@ -929,8 +995,8 @@ if [ "$SOURCE_DIR" = "$INSTALL_DIR" ] || [ "$SOURCE_DIR" = "$INSTALL_REAL" ]; th
 fi
 echo ""
 # 配置先（と、紛らわしい /Applications 側の同名フォルダー）の
-# 旧起動ファイル等は、インストール確認の前に消す。確認で中止した
-# 場合や途中で失敗した場合でも残らないようにするため
+# 旧起動ファイル等は、配置を始める前に消す。途中で失敗した場合でも
+# 残らないようにするため
 # （2026-12-21 21:58 再々報告への対処）。
 # ZIP展開フォルダー自体はここでは触らない。
 echo "【配置先の旧ファイル削除】$INSTALL_DIR の一番上を確認しています。"
@@ -944,10 +1010,42 @@ if [ ! -f "$SOURCE_DIR/exe/start-relay.command" ]; then
     echo "ZIPを展開したフォルダーの構成（exe フォルダーとこのファイルが並んでいる形）のまま使ってください。"
     exit 1
 fi
-if ! confirm "この内容でインストールしますか?"; then
-    echo "インストールを行いませんでした（配置先の旧起動ファイル等の削除を除く）。終了します。このターミナルは自動で閉じます。"
-    GSA_USER_CANCEL=1
-    exit 1
+# 中継プログラムが起動中（正面・後方の2台同時使用を含む）なら、
+# 配置先のファイルが使用中で配置に失敗する場合があるため、
+# 安全に終了させてから配置する（録画中なら停止・変換してから終了）
+gsa_relay_ports=""
+for gsa_port in 8765 8766 8767 8768 8769 8770 8771 8772 8773 8774; do
+    if curl -s -m 1 "http://127.0.0.1:$gsa_port/status" >/dev/null 2>&1; then
+        gsa_relay_ports="$gsa_relay_ports $gsa_port"
+    fi
+done
+if [ -n "$gsa_relay_ports" ]; then
+    echo "中継プログラムが起動中です（ポート$gsa_relay_ports）。"
+    echo "確認は聞かず、安全に終了させてから配置します（録画中なら停止・変換してから終了します）。"
+    for gsa_port in $gsa_relay_ports; do
+        curl -s -m 5 -X POST -H "Content-Type: application/json" -d '{}' "http://127.0.0.1:$gsa_port/shutdown" >/dev/null 2>&1 || true
+    done
+    printf '中継プログラムを終了しています。変換中の場合は終わるまで待ちます。'
+    gsa_waited=0
+    gsa_alive=""
+    while [ "$gsa_waited" -lt 360 ]; do
+        gsa_alive=""
+        for gsa_port in $gsa_relay_ports; do
+            if curl -s -m 1 "http://127.0.0.1:$gsa_port/status" >/dev/null 2>&1; then
+                gsa_alive=1
+            fi
+        done
+        if [ -z "$gsa_alive" ]; then break; fi
+        printf '.'
+        sleep 0.5
+        gsa_waited=$((gsa_waited + 1))
+    done
+    printf '\n'
+    if [ -n "$gsa_alive" ]; then
+        echo "中継プログラムを終了できませんでした。GolfSwingAnalyzer の「アプリ終了」で終了してから、もう一度実行してください。"
+        exit 1
+    fi
+    echo "中継プログラムが終了しました。"
 fi
 if [ "$SOURCE_DIR" = "$INSTALL_DIR" ] || [ "$SOURCE_DIR" = "$INSTALL_REAL" ]; then
     echo "既に配置先で実行されているため、配置と掃除を省略します。"
@@ -974,7 +1072,7 @@ else
         echo "新しいZIPを新しい空のフォルダーへ展開し直してから実行してください。"
         exit 1
     fi
-    mkdir -p "$INSTALL_DIR/exe/recordings" || {
+    mkdir -p "$INSTALL_DIR/exe/recordings" 2>>"$GSA_WARN_LOG" || {
         echo "配置先フォルダを作成できませんでした: $INSTALL_DIR"
         exit 1
     }
@@ -1001,7 +1099,7 @@ else
     for f in "$INSTALL_DIR"/GolfSwingAnalyzer.*withRelay.html; do
         [ -f "$f" ] || continue
         if [ "$(basename "$f")" != "$NEW_HTML_NAME" ]; then
-            rm -f "$f" || echo "警告: 旧版HTMLを削除できませんでした: $f"
+            rm -f "$f" 2>>"$GSA_WARN_LOG" || { echo "警告: 旧版HTMLを削除できませんでした: $f"; echo "警告: 旧版HTMLを削除できませんでした: $f" >> "$GSA_WARN_LOG"; }
         fi
     done
     run_with_dots "本体HTMLを配置しています" cp -f "$SOURCE_DIR/$NEW_HTML_NAME" "$INSTALL_DIR/" || {
@@ -1012,7 +1110,7 @@ else
     # 起動ファイルとデスクトップ作成ファイルは、配置先にも
     # ZIP展開直後の一番上にも置かない（2026-12-21 依頼）。
     for name in "インストーラー.command" "アンインストーラー.command"; do
-        [ -f "$SOURCE_DIR/$name" ] && cp -f "$SOURCE_DIR/$name" "$INSTALL_DIR/"
+        [ -f "$SOURCE_DIR/$name" ] && cp -f "$SOURCE_DIR/$name" "$INSTALL_DIR/" 2>>"$GSA_WARN_LOG"
     done
     echo "配置しました: $INSTALL_DIR"
     echo "旧版ファイルは掃除しました。録画は残しています。"
@@ -1048,21 +1146,21 @@ echo "============================================================"
 chmod +x "$INSTALL_DIR/exe/start-relay.command" \\
          "$INSTALL_DIR/インストーラー.command" \\
          "$INSTALL_DIR/アンインストーラー.command" 2>/dev/null || true
-run_with_dots "検疫属性を外しています" xattr -dr com.apple.quarantine "$INSTALL_DIR" 2>/dev/null || true
+run_with_dots "検疫属性を外しています" sh -c 'xattr -dr com.apple.quarantine "$1" 2>/dev/null' sh "$INSTALL_DIR" || true
 # デスクトップに起動アイコン（.app）を作成する
 TARGET="$INSTALL_DIR/exe/start-relay.command"
 # 旧名のアイコンを掃除する（2026-12-22 依頼で「GSwingAnalyzer」に変更。
 # 濁点の分解形など名前の表記が違っても残らないよう部分一致でも消す）
 if [ -e "$OLD_APP" ] || [ -L "$OLD_APP" ]; then
     chmod -R u+w "$OLD_APP" 2>/dev/null || true
-    rm -rf "$OLD_APP" && echo "旧名のアイコンを削除しました: $OLD_APP"
+    rm -rf "$OLD_APP" 2>>"$GSA_WARN_LOG" && echo "旧名のアイコンを削除しました: $OLD_APP"
 fi
 find "$HOME/Desktop/" -maxdepth 1 -name '*中継を起動*' -print0 2>/dev/null |
 while IFS= read -r -d '' old_app; do
     chmod -R u+w "$old_app" 2>/dev/null || true
-    rm -rf "$old_app" && echo "旧名のアイコンを削除しました: $old_app"
+    rm -rf "$old_app" 2>>"$GSA_WARN_LOG" && echo "旧名のアイコンを削除しました: $old_app"
 done
-mkdir -p "$HOME/Desktop" "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$HOME/Desktop" "$APP/Contents/MacOS" "$APP/Contents/Resources" 2>>"$GSA_WARN_LOG"
 ESCAPED=$(printf "%s" "$TARGET" | sed "s/'/'\\\\''/g")
 cat > "$APP/Contents/MacOS/GolfSwingAnalyzerRelay" <<EOF
 #!/bin/bash
@@ -1075,7 +1173,7 @@ xattr -d com.apple.quarantine "\\$TARGET" 2>/dev/null || true
 chmod +x "\\$TARGET" 2>/dev/null || true
 exec open -a Terminal "\\$TARGET"
 EOF
-chmod +x "$APP/Contents/MacOS/GolfSwingAnalyzerRelay"
+chmod +x "$APP/Contents/MacOS/GolfSwingAnalyzerRelay" 2>>"$GSA_WARN_LOG"
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1102,16 +1200,16 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 EOF
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 if [ -f "$INSTALL_DIR/exe/start-relay.icns" ]; then
-    cp "$INSTALL_DIR/exe/start-relay.icns" "$APP/Contents/Resources/AppIcon.icns"
+    cp "$INSTALL_DIR/exe/start-relay.icns" "$APP/Contents/Resources/AppIcon.icns" 2>>"$GSA_WARN_LOG"
 fi
 xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
-touch "$APP"
+touch "$APP" 2>>"$GSA_WARN_LOG" || true
 echo "デスクトップに起動アイコンを作成しました。"
 # アンインストーラーは配置先の一番上に置かれている（配置元から複製済み）
 echo "削除する場合は、配置先の「アンインストーラー.command」をダブルクリックしてください。"
 echo ""
 echo "同梱ファイル（Python と ffmpeg）を確認します。"
-"$INSTALL_DIR/exe/start-relay.command" --setup
+"$INSTALL_DIR/exe/start-relay.command" --setup 2>>"$GSA_WARN_LOG"
 TOOLS_RESULT=$?
 echo ""
 if [ "$TOOLS_RESULT" -eq 0 ]; then
@@ -1129,6 +1227,10 @@ fi
 # 起動はデスクトップの「GSwingAnalyzer」アイコンから行う。
 if [ "$TOOLS_RESULT" -ne 0 ]; then
     exit 1
+fi
+if gsa_show_warnings; then
+    echo "終了します。"
+    exit 0
 fi
 echo "終了します。このターミナルは自動で閉じます。"
 gsa_close_terminal
@@ -1158,6 +1260,7 @@ fi
 # GolfSwingAnalyzer 中継プログラム アンインストーラー（Mac）
 # 配置先一式とデスクトップアイコンを削除します。録画を残す選択もできます。
 # ZIPを展開したフォルダー自体は削除しません。
+gsa_warn_log_init
 INSTALL_DIR="$HOME/Applications/GolfSwingAnalyzer-relay"
 APP="$HOME/Desktop/GSwingAnalyzer.app"
 OLD_APP="$HOME/Desktop/GolfSwingAnalyzer中継を起動.app"
@@ -1179,9 +1282,15 @@ if [ ! -d "$INSTALL_DIR" ] && [ ! -d "$APP" ] && [ ! -e "$OLD_APP" ]; then
     gsa_close_terminal
     exit 0
 fi
-if curl -s -m 1 "http://127.0.0.1:8765/status" >/dev/null 2>&1; then
-    echo "注意: 中継プログラムが起動中の可能性があります（ポート8765）。"
-    echo "先に「すべて終了」で終了してから実行することをお勧めします。"
+gsa_relay_running=""
+for gsa_port in 8765 8766 8767 8768 8769 8770 8771 8772 8773 8774; do
+    if curl -s -m 1 "http://127.0.0.1:$gsa_port/status" >/dev/null 2>&1; then
+        gsa_relay_running="$gsa_relay_running $gsa_port"
+    fi
+done
+if [ -n "$gsa_relay_running" ]; then
+    echo "注意: 中継プログラムが起動中の可能性があります（ポート$gsa_relay_running）。"
+    echo "先に「アプリ終了」で終了してから実行することをお勧めします。"
     echo ""
 fi
 echo "削除の方法を選んでください。"
@@ -1194,9 +1303,9 @@ case "$choice" in
     1) ;;
     2)
         if [ -d "$INSTALL_DIR/exe/recordings" ]; then
-            mkdir -p "$KEEP_DIR" || { echo "録画の退避先を作成できませんでした。何も削除していません。"; exit 1; }
+            mkdir -p "$KEEP_DIR" 2>>"$GSA_WARN_LOG" || { echo "録画の退避先を作成できませんでした。何も削除していません。"; exit 1; }
             # 既にある同名ファイルは上書きしない
-            cp -Rn "$INSTALL_DIR/exe/recordings/." "$KEEP_DIR/" 2>/dev/null
+            cp -Rn "$INSTALL_DIR/exe/recordings/." "$KEEP_DIR/" 2>>"$GSA_WARN_LOG"
             echo "録画を移しました: $KEEP_DIR"
             echo "（同名ファイルが既にある場合は上書きしていません）"
         fi
@@ -1207,15 +1316,15 @@ case "$choice" in
         exit 1
         ;;
 esac
-rm -rf "$APP"
-rm -rf "$OLD_APP"
+rm -rf "$APP" 2>>"$GSA_WARN_LOG"
+rm -rf "$OLD_APP" 2>>"$GSA_WARN_LOG"
 find "$HOME/Desktop/" -maxdepth 1 -name '*中継を起動*' -print0 2>/dev/null |
 while IFS= read -r -d '' old_app; do
     chmod -R u+w "$old_app" 2>/dev/null || true
-    rm -rf "$old_app"
+    rm -rf "$old_app" 2>>"$GSA_WARN_LOG"
 done
 cd "$HOME" || exit 1
-rm -rf "$INSTALL_DIR"
+rm -rf "$INSTALL_DIR" 2>>"$GSA_WARN_LOG"
 if [ -d "$INSTALL_DIR" ]; then
     echo "配置先を削除できませんでした。中継プログラムが起動中の場合は"
     echo "終了してから、もう一度実行してください。"
@@ -1223,6 +1332,10 @@ if [ -d "$INSTALL_DIR" ]; then
 fi
 echo ""
 echo "アンインストールが完了しました。"
+if gsa_show_warnings; then
+    echo "終了します。"
+    exit 0
+fi
 echo "終了します。このターミナルは自動で閉じます。"
 gsa_close_terminal
 exit 0

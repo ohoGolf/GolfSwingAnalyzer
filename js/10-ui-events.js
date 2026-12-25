@@ -1,8 +1,11 @@
 /* ================= 設定 ================= */
-function openMenu(){ modeUI(); $('#menu').classList.remove('hidden'); $('#menuScrim').classList.remove('hidden'); if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }      // 開くたびに表示状態（取り込み方法の選択・説明文の表示/非表示）を再評価する。フォーカスは外す（スクリムの下に隠れたボタンへ iPad がスクロールしようとして画面がずれるのを防ぐ。2026-12-12 設定ボタンでファイル名バーが出て画面が下がる報告への対策）
+function openMenu(){ modeUI(); if (typeof syncStabCheckbox === 'function') syncStabCheckbox(); $('#menu').classList.remove('hidden'); $('#menuScrim').classList.remove('hidden'); if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }      // 開くたびに表示状態（取り込み方法の選択・説明文の表示/非表示）を再評価する。フォーカスは外す（スクリムの下に隠れたボタンへ iPad がスクロールしようとして画面がずれるのを防ぐ。2026-12-12 設定ボタンでファイル名バーが出て画面が下がる報告への対策）
 function closeMenu(){ $('#menu').classList.add('hidden'); $('#menuScrim').classList.add('hidden'); if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }
 if ('showSaveFilePicker' in window && !isTouchDevice()) $('#rowPick').classList.remove('hidden');      // 保存先を選べるのは、PCのChrome・Edge
-$('#btnMenu').addEventListener('click', () => ($('#menu').classList.contains('hidden') ? openMenu() : closeMenu()));
+$('#btnMenu').addEventListener('click', () => {      // 2026-12-24 ユーザー依頼：録画を止めた後の解析中（読み込み解析中も）に「設定」を押したら、解析を中断して設定に入る。Sキーもこのボタンを押す経路なので同じになる。録画中は録画画面が覆い、どのキーでも停止＆解析が優先する。書き出し中は中断せず従来どおり設定を開くだけにする
+  if ($('#menu').classList.contains('hidden')) { if (typeof cancelAnalysisForSettings === 'function') cancelAnalysisForSettings(); openMenu(); }
+  else closeMenu();
+});
 $('#btnMenuClose').addEventListener('click', closeMenu);
 $('#menuScrim').addEventListener('click', closeMenu);
 // 設定のスクリムとパネル本体も、ボタン・動画エリアと同じくタップを消費する。
@@ -103,7 +106,7 @@ $('#btnPopCancel').addEventListener('click', closeImportPop);
 $('#importScrim').addEventListener('click', closeImportPop);
 $('#importScrim').addEventListener('touchstart', e => { e.preventDefault(); }, { passive:false });
 $('#importScrim').addEventListener('touchend', e => { e.preventDefault(); closeImportPop(); }, { passive:false });
-window.addEventListener('keydown', e => { if (e.key === 'Escape') closeImportPop(); });
+window.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#importPop').classList.contains('hidden')) { e.stopImmediatePropagation(); closeImportPop(); } });      // 取り込み選択表示中のESCはポップアップを閉じるだけにする（後段の通常キー処理へ渡すと、閉じた直後と判定されてアプリ終了まで進んでしまうため）
 $('#fileKeep').addEventListener('change', e => { const f = e.target.files[0]; if (f) { noteImportUsed('file'); handleFile(f, { keep:true }); } e.target.value = ''; });
 $('#btnModeLoadN').addEventListener('click', () => { S.loadMode = 'normal'; Store.set('gsa.loadMode', S.loadMode); modeUI(); Persist.saveSoon(); });
 $('#btnModeLoadK').addEventListener('click', () => { S.loadMode = 'keep'; Store.set('gsa.loadMode', S.loadMode); modeUI(); Persist.saveSoon(); });
@@ -216,12 +219,12 @@ $('#selView').addEventListener('change', async e => {
   } finally { viewChangeBusy = false; }
 });
 $('#chkStab').addEventListener('change', async e => {
-  if (!S.analyzed) return;
-  if (viewChangeBlocked()) { e.target.checked = e.target.dataset.gsaPrev === '1'; showError('処理中は手ブレ補正を切り替えられません。終わってからお試しください。', true); return; }
+  if (!S.analyzed || !S.stab || !S.stab.judged) { syncStabCheckbox(); return; }      // 動画を取得して自動判定するまではONにできない（初期値OFFへ戻す。説明文で自動判定であることは示してある）
+  if (viewChangeBlocked()) { syncStabCheckbox(); showError('処理中は手ブレ補正を切り替えられません。終わってからお試しください。', true); return; }
   viewChangeBusy = true; const seq0 = videoSeq;
   try {
     stopPlayAll();
-    setStabilize(e.target.checked); S.motionBox = null;
+    setStabilize(e.target.checked, e.target.checked); S.motionBox = null;      // 手動切替として記録し、復元時に自動判定で上書きしない
     FC.gen++; FC.builtRange = ''; FC.map.clear(); FC.bytes = 0; FC.building = false;      // キャッシュ保存時のずらし量は切替前の条件で測られているため、世代を進めて作り直し、構築中の旧条件コマも混入させない
     await computeAutoCrop();
     if (seq0 !== videoSeq) return;
@@ -229,6 +232,7 @@ $('#chkStab').addEventListener('change', async e => {
     fitView(); regenerate(false); refreshInfo(); paint();
   } finally { viewChangeBusy = false; }
 });
+syncStabCheckbox();      // 起動直後は動画未取得＝OFF・判定理由空（ブラウザのフォーム復元でチェックが戻っていても消す）
 /* 画面右端の拡大・縮小・パンボタン（2026-12-14 依頼。PCでピンチが使えないため）。
    ピンチと同じ表示窓（ws.zoom・ws.cx・ws.cy）を動かす。
    押し続けると繰り返す（PCのマウス・iPadの長押しの両方）。タップ消費は全ボタン共通処理に任せる */
@@ -547,16 +551,61 @@ $('#btnSelHide').addEventListener('click', () => {            // 選択した線
 /* ================= キーボード ================= */
 let lastNudge = { id:null, t:0 };                              // 矢印キーの連続押しは1手としてまとめる（undo履歴を細切れにしない）
 window.addEventListener('keydown', e => {
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;      // Ctrl+R 等のブラウザ操作では R/W/S/ESC を発動させない（Shift・CapsLock は大文字小文字を問わず効く）
   const el = document.activeElement, tag = el && el.tagName;
   const textual = tag === 'TEXTAREA' || tag === 'SELECT' || (tag === 'INPUT' && el.type === 'number');
   const k = e.key;
+  if (e.isComposing || e.keyCode === 229 || k === 'Process') return;      // IME変換中はどのキー操作も発動させない（変換の取り消し等を邪魔しない）
+  // 文字入力欄（中継アドレス等）・選択欄にフォーカスがある間は R/W/S を発動させない。
+  // スライダー・チェックボックス等へのフォーカスでは発動する
+  const textInput = textual || (el && el.isContentEditable) || (tag === 'INPUT' && ['text', 'search', 'url', 'email', 'tel', 'password'].includes(el.type));
+  const menuOpen = !$('#menu').classList.contains('hidden');
+  const recModalOpen = !$('#recModal').classList.contains('hidden');
+  const relayModalOpen = !$('#relayModal').classList.contains('hidden');
+  const recOpen = recModalOpen || relayModalOpen;
+  const resultOpen = !$('#resultModal').classList.contains('hidden');
+  // 2026-12-24 ユーザー依頼：録画設定画面では R＝録画開始、ESC＝アプリ終了（直接・中継とも）。
+  // カメラ・解像度・fpsの選択欄にフォーカスが残っていても効かせる（変更直後に押すため）。
+  // 線選択・線追加・設定等が残っていても、録画設定画面ではESCはアプリ終了を優先する。
+  // 録画中・中継開始依頼中はキャプチャ段階のキー処理（js/13）が先に受けて
+  // 停止＆解析になるため、ここへは来ない
+  if (recOpen && !e.repeat) {
+    if (k === 'Escape') { e.preventDefault(); if (typeof exitAll === 'function') exitAll(); return; }
+    if (k.length === 1 && k.toLowerCase() === 'r') {
+      const b = recModalOpen ? $('#btnRecStart') : $('#btnRelayStart');
+      if (b && !b.disabled && !b.classList.contains('hidden')) { e.preventDefault(); b.click(); }
+      return;      // 開始ボタンが隠れている・無効な間（自動開始待ち・カメラアプリ撮影・通信中）は何もしない
+    }
+  }
   if (k === 'Escape') {
-    if (!$('#resultModal').classList.contains('hidden')) { $('#resultModal').classList.add('hidden'); if (typeof releaseResultVideo === 'function') releaseResultVideo(); }      // 閉じるボタンと同じく結果動画・Blobを解放する
-    else if (!$('#menu').classList.contains('hidden')) closeMenu();
+    if (e.repeat) return;      // 長押しで閉じる→終了と連鎖させない
+    if (resultOpen) { $('#resultModal').classList.add('hidden'); if (typeof releaseResultVideo === 'function') releaseResultVideo(); }      // 閉じるボタンと同じく結果動画・Blobを解放する
+    else if (menuOpen) closeMenu();      // 設定が開いている間は、従来どおり設定を閉じる（もう一度押すとアプリ終了）
+    else if (!$('#importPop').classList.contains('hidden')) closeImportPop();
     else if (S.addMode) { S.addMode = false; view.style.cursor = 'default'; updateSelUI(); }
     else if (S.sel) { S.sel = null; updateSelUI(); repaint(); }
+    else if (!textInput && typeof exitAll === 'function') exitAll();      // 2026-12-24 ユーザー依頼：動画表示中（・録画前プレビュー中）の ESC は「アプリ終了」ボタンと同じ経路（確認ダイアログなしで即終了し、中継プログラムの終了も同じ）。録画中はキャプチャ段階のキー処理が先に受けて停止＆解析になるため、ここへは来ない
     return;
+  }
+  // 2026-12-24 ユーザー依頼：R＝動画取り込み、W＝書き出し、S＝設定。
+  // いずれも対応するボタンを押したときとまったく同じ経路を通す（初回選択
+  // ポップアップ・書き出しボタンの表示条件・設定の開閉トグルをそのまま使う）。
+  // 録画中はキャプチャ段階のキー処理（js/13）が先に受けて停止＆解析になるため、
+  // ここへは来ない。録画前プレビュー・結果画面では発動させず、設定が開いて
+  // いる間は S（閉じる）だけ効かせる。
+  const lk0 = k.length === 1 ? k.toLowerCase() : k;
+  if ((lk0 === 'r' || lk0 === 'w' || lk0 === 's') && !e.repeat && !textInput && !resultOpen) {
+    if (lk0 === 's') {
+      if (!recOpen) { e.preventDefault(); closeImportPop(); $('#btnMenu').click(); return; }      // 設定ボタンと同じ開閉トグル
+    } else if (!menuOpen && !recOpen) {
+      if (lk0 === 'r') {
+        const b = $('#btnImport');
+        if (b && !b.disabled) { e.preventDefault(); b.click(); return; }      // 選択ポップアップ表示中はボタンと同じく閉じる
+      } else {
+        const b = $('#btnExportTop');
+        if (S.analyzed && b && !b.disabled && !b.classList.contains('hidden') && !S.busy && !S.rtExport) { e.preventDefault(); closeImportPop(); b.click(); return; }      // 動画未読み込み・書き出し中は発動させない
+      }
+    }
   }
   if (!S.analyzed || textual) return;
   if (!$('#recModal').classList.contains('hidden') || !$('#relayModal').classList.contains('hidden') || !$('#resultModal').classList.contains('hidden')) return;      // 録画（直接・中継）・結果画面の表示中は再生系キーを効かせない

@@ -90,7 +90,43 @@ function renderFrame(ctx, W, H, win, shift, el, scale){
   if (!playing || win.x + shift[0] < 0 || win.y + shift[1] < 0 || win.x + shift[0] + win.w > S.vw || win.y + shift[1] + win.h > S.vh) { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); }      // 再生中は全面の黒塗りを省く（描画先は常に全面を覆い、切り出しが画の内側なら黒塗りは見えない。全面塗り＋全面描画の二重のGPU作業が表示間隔の揺れになる）
   ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = playing ? 'medium' : 'high';      // 再生中は拡大描画を軽くする（1コマの予算を超えると提示コマを取りこぼし、重要区間で復帰が頻発してカクカクする）
   const sc = scale || 1;      // フレームキャッシュの縮小画像を描くときは、切り出し位置も同じ倍率にする（win・shift は動画座標のまま）
-  ctx.drawImage(el || wv, (win.x + shift[0]) * sc, (win.y + shift[1]) * sc, win.w * sc, win.h * sc, 0, 0, W, H);   // スタビライズ：基準フレームに合わせて切り出し位置をずらす
+  if (typeof shiftHasTransform === 'function' && shiftHasTransform(shift)) {
+    // スタビライズ（射影変換）：現在のコマを基準コマの座標へ戻して描く。
+    // Canvas 2D には射影変換が無いため、表示範囲を格子に分け、各三角形を
+    // アフィン変換で描く。遠近成分が無い場合は格子1枚で従来と同じ描画になる。
+    // 補助線は基準座標のまま描かれるので、画像と線で同じ変換を使うことになる
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    const projective = Math.abs(shift[6] || 0) > 0.0005 || Math.abs(shift[7] || 0) > 0.0005;
+    const nx = projective ? Math.max(3, Math.min(6, Math.round(win.w / 260))) : 1;
+    const ny = projective ? Math.max(3, Math.min(10, Math.round(win.h / 260))) : 1;
+    const overlapX = win.w / Math.max(1, W) * 1.2, overlapY = win.h / Math.max(1, H) * 1.2;      // 格子の継ぎ目に線が出ないよう少し重ねる
+    const img = el || wv;
+    const drawTri = (src, dst) => {
+      const den = (src[1][0] - src[0][0]) * (src[2][1] - src[0][1]) - (src[2][0] - src[0][0]) * (src[1][1] - src[0][1]);
+      if (Math.abs(den) < 1e-9) return;
+      const a = ((dst[1][0] - dst[0][0]) * (src[2][1] - src[0][1]) - (dst[2][0] - dst[0][0]) * (src[1][1] - src[0][1])) / den;
+      const c = ((dst[2][0] - dst[0][0]) * (src[1][0] - src[0][0]) - (dst[1][0] - dst[0][0]) * (src[2][0] - src[0][0])) / den;
+      const b = ((dst[1][1] - dst[0][1]) * (src[2][1] - src[0][1]) - (dst[2][1] - dst[0][1]) * (src[1][1] - src[0][1])) / den;
+      const d = ((dst[2][1] - dst[0][1]) * (src[1][0] - src[0][0]) - (dst[1][1] - dst[0][1]) * (src[2][0] - src[0][0])) / den;
+      ctx.save();
+      ctx.beginPath(); ctx.moveTo(dst[0][0], dst[0][1]); ctx.lineTo(dst[1][0], dst[1][1]); ctx.lineTo(dst[2][0], dst[2][1]); ctx.closePath(); ctx.clip();
+      ctx.setTransform(a, b, c, d, dst[0][0] - a*src[0][0] - c*src[0][1], dst[0][1] - b*src[0][0] - d*src[0][1]);
+      const sx = Math.min(src[0][0], src[1][0], src[2][0]), sy = Math.min(src[0][1], src[1][1], src[2][1]);
+      const sw = Math.max(src[0][0], src[1][0], src[2][0]) - sx, sh = Math.max(src[0][1], src[1][1], src[2][1]) - sy;
+      ctx.drawImage(img, sx, sy, sw, sh, sx, sy, sw, sh);      // 三角形の外接矩形だけ描く（全面描画を格子の数だけ繰り返さない）
+      ctx.restore();
+    };
+    for (let gy = 0; gy < ny; gy++) for (let gx = 0; gx < nx; gx++) {
+      const x0 = win.x + win.w * gx / nx - overlapX, x1 = win.x + win.w * (gx + 1) / nx + overlapX;
+      const y0 = win.y + win.h * gy / ny - overlapY, y1 = win.y + win.h * (gy + 1) / ny + overlapY;
+      const refPts = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+      const dstPts = refPts.map(q => [(q[0] - win.x) * W / win.w, (q[1] - win.y) * H / win.h]);
+      const srcPts = refPts.map(q => { const r = shiftPoint(q, shift); return [r[0] * sc, r[1] * sc]; });
+      drawTri([srcPts[0], srcPts[1], srcPts[2]], [dstPts[0], dstPts[1], dstPts[2]]);
+      drawTri([srcPts[0], srcPts[2], srcPts[3]], [dstPts[0], dstPts[2], dstPts[3]]);
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  } else ctx.drawImage(el || wv, (win.x + shift[0]) * sc, (win.y + shift[1]) * sc, win.w * sc, win.h * sc, 0, 0, W, H);   // 平行移動だけの場合は切り出し位置をずらす
 }
 function clearView(){ try { vctx.clearRect(0, 0, view.width, view.height); } catch (e) {} }      // キャンバスの描画を消す（空の状態に戻るときに前の動画のフレームが残らないように）
 async function showFirstFrame(keep){      // 読み込み直後、解析の前に1フレーム目だけ先に表示する（ファイルを選択した後、その画面や前の画面が長く残らないように）。解析が終われば通常の補助線付き表示に置き換わる
@@ -109,6 +145,23 @@ async function showFirstFrame(keep){      // 読み込み直後、解析の前�
   view.classList.remove('hidden');
   const f = S.file;
   vctx.setTransform(1, 0, 0, 1, 0, 0); vctx.fillStyle = '#000'; vctx.fillRect(0, 0, view.width, view.height);      // まず黒で画面を切り替える。確認前に動画を描くと、前の動画のフレームが出ることがある（下記）
+  if (srcIsMjpeg()) {      // JPEG方式：先頭のJPEGフレームを直接描く（動画要素の提示確認は不要）
+    let drew = false;
+    try {
+      await decodeAt([0], src => {
+        if (S.file !== f) return;
+        renderFrame(vctx, view.width, view.height, { x:0, y:0, w:S.vw, h:S.vh }, [0, 0], src);
+        drew = true;
+        if (keep && keep.segs && $('#chkLines').checked) {
+          const sx = S.vw / keep.vw, sy = S.vh / keep.vh, saved = S.segs;
+          S.segs = keep.segs.map(g => ({ visible:g.visible, p1:[g.p1[0] * sx, g.p1[1] * sy], p2:[g.p2[0] * sx, g.p2[1] * sy] }));
+          drawLinesWin(vctx, { x:0, y:0, w:S.vw, h:S.vh }, view.width);
+          S.segs = saved;
+        }
+      });
+    } catch (e) {}
+    return;
+  }
   // 最初のフレームが実際に提示されるまで待ってから描く。loadeddata 直後の drawImage は、WebKit では
   // 前の動画で表示していたフレーム（フィニッシュ等）が返ることがあり、早期表示にフィニッシュが
   // 出てしまう報告があった（書き出し先頭コマ問題と同種で、提示前の drawImage が古いフレームを返す）。
@@ -151,7 +204,8 @@ let lastMediaTime = null;      // 診断用：プレビュー要素が最後に�
 let dbgEl = null, lastDbgTxt = '';      // 診断表示の要素と前回の文字列（再生中の毎フレーム、要素検索と同一文字列の書き直しを避ける）
 let lastAppliedShift = null, lastAppliedT = null;      // 直近の描画で使ったずらし量とその目標時刻（落ち着き確認用）
 let settleTimer = null, settleToken = 0;
-function scheduleSettleCheck(t, tries){      // 確定画（キャッシュ・静止画・控えた画）で表示中なら、要素をシークし直して描き替えない（画だけ前後する経路を断つ）
+function scheduleSettleCheck(t, tries){ if (srcIsMjpeg()) return;      // JPEG方式は動画要素の落ち着き確認をしない
+  // 確定画（キャッシュ・静止画・控えた画）で表示中なら、要素をシークし直して描き替えない（画だけ前後する経路を断つ）
   if (paintSrc && paintSrc.idx === shownIdx && shownPt != null) return;      // シーク直後はデコーダがまだ荒いフレームを出すことがあり（特に解析直後の最初のフレーム）、その画像で推定したずらし量が1コマだけ外れ値になる。少し待って同じフレームをシークし直し、推定をやり直して、違っていたら描き直す。tries は提示が目的位置に届かなかったときの再試行回数
   if (settleTimer) clearTimeout(settleTimer);
   const token = ++settleToken, seq = videoSeq;
@@ -230,7 +284,8 @@ function elementFrameMatchesShown(pt){      // 動画要素がいま提示して
   if (shownPt != null) return Math.abs(pt - shownPt) <= 0.25 / fps;
   return Math.abs(pt - shownIdx / fps) <= 0.5 / fps + 1e-9;      // 提示時刻が表示コマ番号に最も近い場合だけ一致とみなす
 }
-function snapshotShownFrame(shift){      // いま要素から描いた画を、表示コマ番号の確定画として控える。控えた画と番号が対になるため、以後の再描画で画だけが前後しない
+function snapshotShownFrame(shift){ if (srcIsMjpeg()) return;      // JPEG方式では動画要素の画を控えない
+  // いま要素から描いた画を、表示コマ番号の確定画として控える。控えた画と番号が対になるため、以後の再描画で画だけが前後しない
   try {
     const sc = Math.min(1, 1920 / Math.max(S.vw, S.vh));
     const cv = document.createElement('canvas');
@@ -243,7 +298,7 @@ function snapshotShownFrame(shift){      // いま要素から描いた画を、
 function commitDisplay(idx, img, opts){      // 表示コマの確定はここだけ。画・番号・提示時刻・署名・位置を対で差し替え、描けなければ前の確定状態へ戻す（番号だけ進む状態を残さない）
   const o = opts || {};
   const prev = { shownIdx, shownPt, shownSig, paintSrc, previewT, previewTarget };
-  paintSrc = { idx, img, seq:videoSeq, scale:o.scale != null ? o.scale : ((img.width || FC.cw) / Math.max(1, S.vw)), shift:o.shift || [0, 0], pt:o.pt != null ? o.pt : null, sig:o.sig || null, initial:!!o.initial, frozen:!!o.frozen };
+  paintSrc = { idx, img, seq:videoSeq, scale:o.scale != null ? o.scale : ((img.width || FC.cw) / Math.max(1, S.vw)), shift:o.shift || [0, 0], pt:o.pt != null ? o.pt : null, sig:o.sig || null, initial:!!o.initial, frozen:!!o.frozen, kind:o.kind || null };
   shownIdx = idx; shownPt = paintSrc.pt; shownSig = paintSrc.sig; shownStale = false;
   previewT = previewTarget = o.tt != null ? o.tt : idxCenter(idx);
   let painted = false;
@@ -253,7 +308,7 @@ function commitDisplay(idx, img, opts){      // 表示コマの確定はここ�
 }
 function paint(allowBlack, trustedStep){      // trustedStep はコマ操作・シーク処理自身が確認して描く場合だけ真。背景の再描画では表示コマと違う要素の画を描かない（下の同一性ガード）      // allowBlack は黒コマ判定で何度も描き直しに失敗したときの最終手段（本当に暗い場面をいつまでも表示できない状態にしないため）
   const ws = activeWS(); if (!S.analyzed || !ws) return false;
-  if (!playing && !playRecovering && !playStarting && Date.now() >= fcResumeAt) fcEnsure();      // コマ落ち復帰中も構築を始めない（構築用デコーダと競合して再開直後にまたコマが飛ぶため）      // 解析直後の表示から背景構築を始める（コマ操作を待たない。構築済みなら何もしない）。再生停止直後と黒コマ再取得中は、構築用デコーダとの競合を避けて少し待ってから再開する
+  if (!playing && !playRecovering && !playStarting && (srcIsMjpeg() || Date.now() >= fcResumeAt)) fcEnsure();      // JPEG方式は構築が無いので再開待ちでも登録状態を合わせる      // コマ落ち復帰中も構築を始めない（構築用デコーダと競合して再開直後にまたコマが飛ぶため）      // 解析直後の表示から背景構築を始める（コマ操作を待たない。構築済みなら何もしない）。再生停止直後と黒コマ再取得中は、構築用デコーダとの競合を避けて少し待ってから再開する
   if (!fitFrozen()) { const d = winDims(ws); if (Math.abs(d.w / d.h - view.width / view.height) > 0.003) fitView(); }       // ズームで縦横比が変わったときは、先にキャンバスを合わせる。コマ送り中（凍結中）は縦横比の丸め差でも合わせ直さない（表示サイズを変えない保証）
   else { const d = winDims(ws); if (fitFreezeAsp != null && Math.abs(d.w / d.h - fitFreezeAsp) > 0.0001) fitView(); }      // 凍結中でも縦横比が本当に変わった（ズーム）ときだけ合わせ直す（fitView 側で凍結を解く）
   // 表示状態（shownIdx/shownPt/shownSig/paintSrc）は paint では書き換えない。
@@ -265,7 +320,18 @@ function paint(allowBlack, trustedStep){      // trustedStep はコマ操作・�
   if ((playStarting || playRecovering) && !trustedStep && !(paintSrc && paintSrc.idx === shownIdx)) return true;      // 開始待ち・復帰中の背景再描画も、確定済みの画がある場合だけ描く
   const win = winRect(ws), W = view.width, H = view.height, k = W / win.w;
   if (paintSrc && paintSrc.seq !== videoSeq) paintSrc = null;      // 前の動画のキャッシュ画像は、コマ番号が一致しても描かない（動画切り替え時の無効化の二重の守り）
-  const fromCache = paintSrc && paintSrc.img && paintSrc.idx === shownIdx;      // 確定済みの画（キャッシュ・静止画・要素から控えた画）が表示番号と一致する場合は常に出所をそれに一本化する      // キャッシュ描画中は動画要素の現在位置と表示コマが違うことがあるため、ずらし量もキャッシュ側の値を使う。表示コマ番号と一致するキャッシュだけを使う（以前は目標の±1コマまで許していたため、隣のコマの画を描いたまま表示コマが進んだように見える経路があった）
+  let fromCache = paintSrc && paintSrc.img && paintSrc.idx === shownIdx;
+  if (srcIsMjpeg() && !fromCache && shownIdx != null) {      // JPEG方式では動画要素の画を描かず、表示コマのJPEGフレームへ戻す
+    const entry0 = FC.map.get(shownIdx);
+    if (entry0 && entry0.seq === videoSeq) {
+      const img0 = fcDecodedSync(shownIdx);
+      if (img0) return paintCacheIdx(shownIdx, entry0, img0);
+      const idx0 = shownIdx, seq0 = videoSeq;
+      fcDecode(idx0).then(im2 => { if (im2 && seq0 === videoSeq && shownIdx === idx0 && !(paintSrc && paintSrc.idx === idx0)) paintCacheIdx(idx0, entry0, im2); }).catch(() => {});
+    }
+    restoreGoodCanvas();
+    return false;
+  }      // 確定済みの画（キャッシュ・静止画・要素から控えた画）が表示番号と一致する場合は常に出所をそれに一本化する      // キャッシュ描画中は動画要素の現在位置と表示コマが違うことがあるため、ずらし量もキャッシュ側の値を使う。表示コマ番号と一致するキャッシュだけを使う（以前は目標の±1コマまで許していたため、隣のコマの画を描いたまま表示コマが進んだように見える経路があった）
   // 黒コマ対策（2026-12-14 IMG_3852.MOV「再生中に補助線は表示されているのに、動画本体が
   // 真っ暗になるフレームがあります」）：renderFrame は黒で塗ってから動画を描くため、
   // デコーダの競合等で drawImage が黒い画（または何も）返さないと、補助線だけが残った
@@ -336,10 +402,14 @@ function paint(allowBlack, trustedStep){      // trustedStep はコマ操作・�
       // そのコマの値、無ければ直近値を使う。推定で描画が1コマ分遅れると、
       // 次のコマが提示されてこのコマが表示されずに飛ばされるため
       const ce = FC.map.get(shownIdx);
-      preShift = (ce && ce.seq === videoSeq && ce.shift) ? ce.shift : (typeof shiftCache !== 'undefined' ? shiftCache.v : [0, 0]);
+      // 事前計算済みのずらし量を最優先（最初の再生で直近値の流用と実測が行き来して振動しないように）。
+      // 事前計算もキャッシュも無いコマでは、古いずらし量を使い続けると再生の最初のところで
+      // 画像がだんだん縮小／移動して止まって見えないため、重要区間（ダウンスイング〜インパクト）
+      // 以外ではそのコマで測る。重要区間ではコマ落ちを避けて直近値を使う
+      preShift = stabShiftAt(shownIdx) || ((ce && ce.seq === videoSeq && ce.shift) ? ce.shift : (!critPlay ? currentShift(video) : (typeof shiftCache !== 'undefined' ? shiftCache.v : [0, 0])));
     } else preShift = currentShift(video);      // 再生中は先にずらし量を測り、その読み戻しの平均輝度を黒判定にも使う（読み戻しを1回に統合する）
   }
-  const verifiedStill = !!(fromCache && paintSrc.initial);      // 提示時刻を確認して控えた初期表示の静止画は、暗い場面でもそのまま描く（黒コマ判定で捨てると、動画要素の古い画へ戻る経路になるため）
+  const verifiedStill = !!(fromCache && (paintSrc.initial || paintSrc.kind === 'mjpeg'));      // JPEGフレームそのものは暗い場面でもそのまま描く（黒コマ判定で捨てない）      // 提示時刻を確認して控えた初期表示の静止画は、暗い場面でもそのまま描く（黒コマ判定で捨てると、動画要素の古い画へ戻る経路になるため）
   if (!allowBlack && !skipRender && !verifiedStill) {
     // 再生中の黒判定読み戻しは毎コマ行わない（GPU同期が描画予算を超える一因。スライダー表示は
     // 署名平均で済むため滑らかだった）。キャッシュ署名があればそれを使い、無ければ10コマに1回測る
@@ -379,8 +449,17 @@ function paint(allowBlack, trustedStep){      // trustedStep はコマ操作・�
       if (blackRetryTimer) { clearTimeout(blackRetryTimer); blackRetryTimer = null; } blackRetryN = 0;      // 正常コマが描ける状態に戻ったので、描き直しの予約は取り消す
     }
   }
-  const sh = fromCache ? ((S.stab && S.stab.enabled) ? (paintSrc.shift || [0, 0]) : [0, 0]) : (preShift || (skipRender ? shiftCache.v : currentShift(video)));      // 描かないコマではずらし量を新規計算しない（診断表示には直近値を使う）
-  lastAppliedShift = sh; lastAppliedT = previewTarget;
+  // スタビライズのずらし量：画像と補助線は常に同じ値で描く（別々に平滑化すると
+  // 補助線が背景に対して動く。2026-12-25 11:32報告）。振動は事前計算系列の平滑化で抑える
+  let rawShift = [0, 0], sh = [0, 0];
+  if (S.stab && S.stab.enabled) {
+    if (fromCache) { rawShift = stabShiftAt(paintSrc.idx != null ? paintSrc.idx : shownIdx) || paintSrc.shift || (!critPlay && paintSrc.img ? clampShift(estShift(grabSmall(paintSrc.img).g), S.stab.mx, S.stab.my) : [0, 0]); sh = rawShift; }      // 画像と補助線は同じずらし量。事前計算もキャッシュ値も無いコマは0で描かずその画で測る（最初の再生で縮小・移動して見えないように）
+    else if (preShift) { rawShift = preShift; sh = rawShift; }
+    else if (skipRender || srcIsMjpeg()) { sh = shiftCache.v; rawShift = shiftCache.raw || sh; }
+    else { sh = currentShift(video); rawShift = shiftCache.raw || sh; }
+  }
+  const lineOff = [0, 0];      // 補助線だけ余分にずらす方式は廃止（推定のばらつき分だけ線が背景に対して動いた。2026-12-25 11:32報告）
+  lastAppliedShift = rawShift; lastAppliedT = previewTarget;      // 停止時の控え（snapshotShownFrame）には実測値を残し、停止後は平滑化の遅れなしで描く
   if (!skipRender) {
     if (fromCache) renderFrame(vctx, W, H, win, sh, paintSrc.img, paintSrc.scale);
     else renderFrame(vctx, W, H, win, sh, video);
@@ -408,9 +487,9 @@ function paint(allowBlack, trustedStep){      // trustedStep はコマ操作・�
   { const dbg = playing ? null : (dbgEl || (dbgEl = $('#dbgInfo'))); if (dbg) { const dd = S.Odbg && S.Odbg.dd ? ' dd[' + (/ang=(\d) res=(\d)/.test(S.Odbg.dd) ? S.Odbg.dd.replace(/.*ang=(\d) res=(\d).*/, 'ang=$1 res=$2') : S.Odbg.dd) + ']' : ''; const txt = '［診断］' + (S.view || '') + (S.Odbg ? ' th=' + S.Odbg.th + ' tf=' + S.Odbg.tf + dd : ' 検出=' + (S.Onote && S.Onote.includes('差分') ? '差分' : '推定')) + (S.silM ? ' sil=' + (S.silM.headCrown == null ? '-' : Math.round(S.silM.headCrown)) + '/' + (S.silM.rear == null ? '-' : Math.round(S.silM.rear)) : '') + (Math.abs(sh[0]) > 0.5 || Math.abs(sh[1]) > 0.5 ? ' ずれ x' + sh[0].toFixed(1) + ' y' + sh[1].toFixed(1) : '') + (S.anchorD ? ' 補正=' + S.anchorD[0].toFixed(0) + ',' + S.anchorD[1].toFixed(0) : '') + (playing ? '' : ' fps=' + S.fps + (S.dupSuspected ? ' 重複' : '') + ' コマ=' + (shownIdx == null ? '-' : shownIdx) + (stepTargetIdx != null && stepTargetIdx !== shownIdx ? '→' + stepTargetIdx : '') + ' 目標=' + previewTarget.toFixed(3) + ' 提示=' + ((fromCache && paintSrc.pt != null ? paintSrc.pt : (shownPt != null ? shownPt : presentedOf(video))) == null ? '-' : (fromCache && paintSrc.pt != null ? paintSrc.pt : (shownPt != null ? shownPt : presentedOf(video))).toFixed(3)) + ' 出所=' + (fromCache ? (paintSrc.frozen ? '控画' : paintSrc.initial ? '静止画' : 'キャッシュ') : '要素') + ' fc=' + FC.map.size + '/' + FC.total + (FC.note ? '(' + FC.note + ')' : '') + (playStats.n ? ' 描画' + Math.round(playStats.ms / playStats.n) + '/' + Math.round(playStats.max) + 'ms 飛' + playStats.skipped + ' 復' + playStats.recoveries + (playStats.route ? ' 経路' + playStats.route : '') + (playStats.maxGap ? ' 間隔最大' + Math.round(playStats.maxGap) + 'ms' : '') + (playStats.waits ? ' 復号待ち' + playStats.waits + '回/' + Math.round(playStats.waitMs) + 'ms' : '') : '') + barHintDbg); if (txt !== lastDbgTxt) { lastDbgTxt = txt; dbg.textContent = txt; } if (!playing) { dbg.style.left = (view.offsetLeft + 8) + 'px'; dbg.style.top = (view.offsetTop + 6) + 'px'; } } }      // 位置の読み取り（offsetLeft）はレイアウト再計算を強いるため、重要区間の再生中は行わない（位置は再生中に変わらない）      // 診断表示は必要最小限に（2026-12-12 ユーザー依頼）：view・th/tf・dd[ang/res]（不発は dd[skip]、例外は dd[err:...]）・sil=crown/rear だけを常時出し、ずれ・補正は値があるときだけ付ける。コマ送りの切り分け用に、一時停止中だけ fps・表示コマ番号（連打の最終目標が違うときは →目標コマ番号）・目標時刻・提示時刻（mediaTime）を付ける。Nキー1回でコマ番号が1増え、Vキー1回で1減ることを実機で確認できる。t0・開始・m/l/s/ths/G/T/h/e/off は表示しない（Odbg 自体は保持する）。再生中の毎フレーム描画で同じ文字列を書き直さない（レイアウト再計算の回避）。診断は動画を動かしても見えるよう、処理時間ログの表示中も含めて動画左上に常時表示する（2026-12-15 ユーザー確認）
   if (!playing && typeof positionTimeLog === 'function') positionTimeLog();      // 再生中は位置読み取りを行わない（位置は再生中に変わらない）      // 処理時間ログ表示中は、窓の大きさ変更等で動画表示が動いても動画の右上の角に追随させる
   const linesOn = (chkLinesEl || (chkLinesEl = $('#chkLines'))).checked;
-  if (linesOn) drawLinesWin(vctx, win, W);
+  if (linesOn) drawLinesWin(vctx, (lineOff[0] || lineOff[1]) ? { x:win.x - lineOff[0], y:win.y - lineOff[1], w:win.w, h:win.h } : win, W);      // 補助線だけ実測との差だけずらし、背景に対して安定させる
   const u = W / Math.max(1, viewCssW || view.clientWidth);      // clientWidth の読み取りは、直前にスライダー・診断等を書き換えていると強制レイアウトになるため、fitView で控えた値を使う          // 画面1px相当のキャンバス座標（getBoundingClientRect より軽い clientWidth で足りる）
-  const V = p => [(p[0] - win.x) * k, (p[1] - win.y) * k];
+  const V = p => [(p[0] + lineOff[0] - win.x) * k, (p[1] + lineOff[1] - win.y) * k];      // 選択中の線・付け根リングも補助線と同じだけずらす
   // 選択中の線の強調と付け根リングも補助線の一部として、「補助線を描く」OFFでは描かない
   // （書き出し側は従来から消えていたが、画面側はリングだけ残っていた。2026-12-12 報告）
   const sel = linesOn ? (S.segs || []).find(s => s.id === S.sel) : null;
@@ -435,7 +514,7 @@ function paint(allowBlack, trustedStep){      // trustedStep はコマ操作・�
     vctx.beginPath(); vctx.arc(o[0], o[1], 9*u, 0, Math.PI*2); vctx.stroke(); vctx.restore();
   }
   if (!skipRender) { shownStale = false; if (!playing) { lastGoodSaveAt = Date.now(); saveGoodCanvas();
-    if (!fromCache && shownIdx != null) snapshotShownFrame(sh);      // 要素から描いた画はその場で控えて確定画にする。以後の背景再描画・落ち着き確認・リサイズで要素を読み直すと、提示遅れで画だけ前後するため
+    if (!fromCache && shownIdx != null && !srcIsMjpeg()) snapshotShownFrame(sh);      // 要素から描いた画はその場で控えて確定画にする。以後の背景再描画・落ち着き確認・リサイズで要素を読み直すと、提示遅れで画だけ前後するため
   } }      // 全画面コピーは再生中は行わず、停止時の描画で控える（0.5秒ごとのコピーが周期的な引っかかりになるため）
   return !skipRender;      // 実際に描けたかを返す（描けなかった重要コマをコマ落ち復帰へ回すため）      // 重要区間の再生中は全画面コピーも行わない（区間を過ぎてから控える）      // 正常に描けた画面（補助線込み）を控える。次に黒い画が来たらここへ戻す。再生中は全画面（最大2000px幅）のコピーを毎コマ行うとiPadで再生が詰まるため、0.5秒に1回へ間引く（戻す画が最大0.5秒古くなるだけ。2026-12-16 iPad再生報告）
 }
@@ -514,7 +593,7 @@ function framePresentedInfo(el, target, maxMs, strict){            // 目的の�
     // （presentedOf）を読み直すと、記録側のコールバックがまだ走っていない場合に
     // 1コマ前の提示時刻を返し、目的コマの画に前のコマの時刻が付いてしまう
     // （フレームキャッシュへ番号と画がずれたまま保存される一因。2026-12-16
-    // f_1w_CIMG2485.MP4「ダウンスイング開始近辺のコマが飛ばされる」）
+    // 参考動画K-f_1w.MP4「ダウンスイング開始近辺のコマが飛ばされる」）
     const fin = ok => { if (!done) { done = true; res({ ok:!!ok, pt: lastPt != null ? lastPt : presentedOf(el), fired: fired || (el._presentedN || 0) !== n0 }); } };
     const cb = (now, meta) => {
       if (done) return;
@@ -683,7 +762,7 @@ function sigMean(sig){      // 画の署名（32×18の輝度）の平均。キ�
 function isBlackFrameMean(mean){      // 平均がほぼ黒で、直前の正常コマは明るかった場合だけ取得失敗とみなす。平均2未満は取得失敗の黒（実測約0.5）とみなし、正常コマ未確認でも黒として扱う
   return mean != null && mean < 10 && (mean < 2 || (lastGoodMean != null && lastGoodMean > 25));
 }
-function entryIsBlack(entry){ return !!entry && isBlackFrameMean(sigMean(entry.sig)); }      // 黒いまま保存されてしまったキャッシュコマか（署名が無いコマは判定できないので従来どおり使う）
+function entryIsBlack(entry){ return !!entry && entry.kind !== 'mjpeg' && isBlackFrameMean(sigMean(entry.sig)); }      // JPEGフレームそのものは取得失敗の黒ではない（暗い場面として扱う）      // 黒いまま保存されてしまったキャッシュコマか（署名が無いコマは判定できないので従来どおり使う）
 let frameSampleCv = null, frameSampleCtx = null;
 function frameMeanOf(el){      // 動画要素の現在の画の平均輝度（16×16へ縮小して測る。書き出し側と同じ方法）
   try {
@@ -717,6 +796,7 @@ function videoFrameMean(){      // プレビュー要素の現在の画の平均
   return mean;
 }
 function handleBlackPaint(fromCache, resched){      // 黒コマを描かずに直前の正常コマを残したときの後始末。resched は操作中のため先送りした再取得の再開
+  if (srcIsMjpeg()) return;      // JPEG方式では原寸フレームを捨てず、動画要素の再取得もしない
   if (fromCache && paintSrc) { fcDeleteEntry(paintSrc.idx); paintSrc = null; }      // 黒いキャッシュコマは捨てる（次回はシークで取得し直す）
   if (playing) return;      // 再生中は次のコマの描画で自然に回復するのを待つ（直前コマが残るので黒画面にはならない）
   fcPauseForPlay();      // 再取得中はキャッシュ構築用デコーダとの競合を止める（構築中 fc=282/470 で黒いままだった実機報告）。構築再開は少し遅らせる
@@ -750,7 +830,7 @@ function handleBlackPaint(fromCache, resched){      // 黒コマを描かずに�
     try { paint(n >= 6 && (m == null || m >= 2 || lastGoodMean == null || lastGoodMean <= 25)); } catch (e) { console.error(e); }
   }, 180);
 }
-function fcIdxOf(t){ return Math.floor(t * Math.max(1, S.fps || 30) + 1e-6); }
+function fcIdxOf(t){ if (srcIsMjpeg()) return mjpegIdxAtTime(t); return Math.floor(t * Math.max(1, S.fps || 30) + 1e-6); }      // JPEG方式は時刻→実フレームの格子番号（pts基準。格子の空き・衝突で番号と画をずらさない）
 function criticalRange(){      // ダウンスイング開始（トップ）からインパクトまでの区間（前後2コマの余裕付き）。この区間は1コマが重要で、再生でもコマ送りでも絶対にコマ落ちさせないため、キャッシュ構築の優先・提示待ちの延長・再生描画の軽量化に使う（2026-12-16 ユーザー要望）
   const fps = Math.max(1, S.fps || 30);
   if (!(S.tp > 0)) return null;
@@ -760,7 +840,7 @@ function criticalRange(){      // ダウンスイング開始（トップ）か�
 function inCritical(t){ const r = criticalRange(); return !!r && t >= r[0] && t <= r[1]; }
 function fcVideoKey(){      // キャッシュがどの動画・どの格子のものかを表すキー。読み込み回数（videoSeq）を先頭に置くため、ファイル名・サイズ・URL文字列・寸法・fps がすべて同じでも、読み込み直せば必ず別のキーになる。ファイル名・サイズ・更新時刻も併記する（診断・切り分け用）
   const f = S.file;
-  return videoSeq + '|' + (f ? (f.name || '') + ':' + (f.size || 0) + ':' + (f.lastModified || 0) : '') + '|' + S.url + '|' + S.vw + 'x' + S.vh + '|' + Math.max(1, S.fps || 30);
+  return videoSeq + '|' + (S.src && S.src.kind || 'mp4') + '|' + (f ? (f.name || '') + ':' + (f.size || 0) + ':' + (f.lastModified || 0) : '') + '|' + (srcIsMjpeg() ? (S.src.frames.length + ':' + (S.src.totalBytes || 0)) : S.url) + '|' + S.vw + 'x' + S.vh + '|' + Math.max(1, S.fps || 30);
 }
 function fcReleaseEl(){      // 構築用動画要素を手放す。古い要素を残すと、破棄済みURLでも読み込み済みの前の動画（カメラ録画等）を再生・取得し続けて新しいキャッシュへ混入させる経路になるため、動画・格子が変わるたびに必ず作り直す
   if (!FC.el) { FC.elSrc = null; return; }
@@ -795,7 +875,8 @@ function invalidatePreviewForNewVideo(){      // 動画が切り替わる時点�
   clearView();      // 前の動画のフレームを画面に残さない（読み込み中は黒／空の状態にする）
   return videoSeq;
 }
-function fcInvalidateKeepPaint(){      // fps学習で格子が変わったとき：旧格子のコマ番号で保持したキャッシュは使えないので捨てるが、表示中の画（paintSrc）自体は正しいコマなので残す（捨てると再描画で動画要素の古い位置の画に戻ってしまう）。新しい格子での構築は fcEnsure が始める
+function fcInvalidateKeepPaint(){ if (srcIsMjpeg()) { FC.key = fcVideoKey(); return; }      // JPEG方式は格子を作り直さず、登録済みフレームを捨てない
+  // fps学習で格子が変わったとき：旧格子のコマ番号で保持したキャッシュは使えないので捨てるが、表示中の画（paintSrc）自体は正しいコマなので残す（捨てると再描画で動画要素の古い位置の画に戻ってしまう）。新しい格子での構築は fcEnsure が始める
   FC.gen++; FC.map.clear(); FC.bytes = 0; FC.builtRange = ''; FC.note = '構築待ち';
   FC.building = false; fcReleaseEl();      // 旧格子の構築は世代違いで終わる。構築用要素も作り直し、古い構築と新しい構築が同じ要素をシークし合わないようにする
   for (const [k, img] of FC.decoded) { if (!paintSrc || paintSrc.img !== img) { try { if (img.close) img.close(); } catch (e) {} } }
@@ -803,7 +884,19 @@ function fcInvalidateKeepPaint(){      // fps学習で格子が変わったと�
   FC.key = fcVideoKey();      // fcEnsure に「格子は新しいもの」と伝え、paintSrc を消す作り直しをさせない（縮小率は旧格子のまま使う。コマ数が減る方向なので上限内に収まる）
   if (paintSrc) { paintSrc.idx = shownIdx; FC.decoded.set(shownIdx, paintSrc.img); FC.decBytes = FC.cw * FC.ch * 4; }
 }
-function fcEnsure(initOnly){      // 動画・fpsが変わったら作り直し、未構築の範囲があれば背景構築を始める。initOnly のときは寸法・総数の初期化だけを行い、構築用デコーダは作らない（コマ操作・リサイズ直後の競合回避）。キーフレーム情報が無い動画（録画直後の断片化MP4等）でも構築する：シーク先の画は提示時刻で検証し、ずれたら実際の提示コマとして保存し、それでも合わない場合は再生しながら取得する（続報7。以前は構築自体を止めていたため、録画動画ではキャッシュが効かなかった）
+function fcEnsure(initOnly){      // JPEG方式では構築を起動せず、登録済みフレームの寸法・総数だけ合わせる
+  if (srcIsMjpeg()) {
+    if (!S.analyzed || !S.vw || !S.vh) return;
+    if (FC.key !== fcVideoKey() || !FC.map.size) fcRegisterMjpeg();
+    else {
+      const i0 = Math.max(0, fcIdxOf(S.start)), i1 = Math.min(fcIdxOf(Math.max(0, S.dur - 0.001)), fcIdxOf(S.end));
+      FC.total = Math.max(0, i1 - i0 + 1);
+      FC.builtRange = fcIdxOf(S.start) + '-' + fcIdxOf(S.end);
+      FC.building = false; FC.buildMode = ''; FC.note = '';
+    }
+    return;
+  }
+  // 動画・fpsが変わったら作り直し、未構築の範囲があれば背景構築を始める。initOnly のときは寸法・総数の初期化だけを行い、構築用デコーダは作らない（コマ操作・リサイズ直後の競合回避）。キーフレーム情報が無い動画（録画直後の断片化MP4等）でも構築する：シーク先の画は提示時刻で検証し、ずれたら実際の提示コマとして保存し、それでも合わない場合は再生しながら取得する（続報7。以前は構築自体を止めていたため、録画動画ではキャッシュが効かなかった）
   if (!S.analyzed || !S.url || !S.vw || !S.vh) return;
   if (!initOnly && Date.now() < fcResumeAt) {      // 構築の再開待ち：構築用要素を作ること自体がデコーダ競合になるため、要素作成も含めて一切始めない。読み込み直後は開始フレームの提示を優先する（2026-12-14 参考動画A-f.MOV「フィニッシュのフレームが最初に表示され、コマ送りするとすぐにセットアップから表示されます」）。再開時刻にタイマーで始め直す
     scheduleFcResume();
@@ -843,6 +936,69 @@ function fcEnsure(initOnly){      // 動画・fpsが変わったら作り直し�
     if (need) fcBuild(FC.gen, range);
   }
 }
+
+function fcRegisterMjpeg(){      // JPEG方式：原寸JPEG Blobをフレームキャッシュへ参照登録する（再圧縮しない。sig/shiftは復号時に遅延計算）
+  if (!srcIsMjpeg() || !S.vw || !S.vh) return false;
+  const fps = Math.max(1, S.fps || 30);
+  const key = fcVideoKey();
+  if (FC.key !== key) {
+    fcClear(); FC.key = key;
+    const frames = Math.max(1, Math.round(Math.max(0.2, S.end - S.start) * fps));
+    const maxPx = (FC.capBytes / frames) / 0.18;
+    let sc = Math.min(1, Math.sqrt(maxPx / (S.vw * S.vh)), 1280 / Math.max(S.vw, S.vh));
+    sc = Math.max(sc, Math.min(1, 320 / Math.max(S.vw, S.vh)));
+    FC.scale = sc; FC.cw = Math.max(2, Math.round(S.vw * sc)); FC.ch = Math.max(2, Math.round(S.vh * sc));
+  }
+  FC.map.clear(); FC.bytes = 0;
+  const src = S.src;
+  let prevIdx = -1, prevEntry = null;
+  for (let i = 0; i < src.frames.length; i++) {
+    const idx = mjpegIdxOfFrame(i);      // ptsの揺れで同じ格子に入るコマも次の空き格子へずらして全実コマを残す（mjpegFrameIdxList）
+    const blob = src.frames[i];
+    for (let g = prevIdx + 1; g < idx; g++) {
+      // ptsの間隔が開いて格子が空く場所は直前の実コマの重複で埋める。空きのままにすると
+      // 再生でその格子を飛ばし（コマが飛ぶ）、重要区間では復号待ち上限で再生が止まって
+      // エラーになる（2026-12-24 実機報告）。重複格子は再生・コマ送りで実コマとして数えない
+      FC.map.set(g, { blob: prevEntry ? prevEntry.blob : blob, bytes: 0, pt: prevEntry ? prevEntry.pt : src.ptsSec[i], shift: null, sig: null, kind: 'mjpeg', dup: true, seq: videoSeq, frameIndex: prevEntry ? prevEntry.frameIndex : i });
+    }
+    const entry = { blob, bytes: blob && blob.size || 0, pt: src.ptsSec[i], shift: null, sig: null, kind: 'mjpeg', dup: false, seq: videoSeq, frameIndex: i };
+    FC.map.set(idx, entry);
+    FC.bytes += blob && blob.size || 0;
+    prevIdx = idx; prevEntry = entry;
+  }
+  const i0 = Math.max(0, fcIdxOf(S.start)), i1 = Math.min(fcIdxOf(Math.max(0, S.dur - 0.001)), fcIdxOf(S.end));
+  FC.total = Math.max(0, i1 - i0 + 1);
+  FC.builtRange = fcIdxOf(S.start) + '-' + fcIdxOf(S.end);
+  FC.building = false; FC.buildMode = ''; FC.note = ''; FC.unsupported = false;
+  const frameBytes = Math.max(1, FC.cw * FC.ch * 4);
+  FC.decCapBytes = Math.max(FC.decCapBytes, frameBytes * 40);      // 初回再生の先読み分を追い出さない
+  return true;
+}
+function fcAheadCount(){ return (S.fps || 30) > 60 ? 24 : 16; }      // 初回再生で止まらないための先読み実コマ数
+async function fcDecodeMany(idxs){      // 同時復号を絞って先読みを完了させる（初期表示用）
+  const list = [...new Set(idxs)].filter(i => FC.map.has(i));
+  let pos = 0;
+  const worker = async () => { while (pos < list.length) { const i = list[pos++]; const e = FC.map.get(i); if (e) e.decodeNgUntil = 0; try { await Promise.race([fcDecodeInner(i), new Promise(r => setTimeout(r, 2500))]); } catch (e) {} } };      // 実復号の完了を待つが、戻らない復号1件で初期表示全体を止めない（復号自体は裏で続き、再生側の待ちで吸収する）
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  return list.filter(i => FC.decoded.has(i)).length;
+}
+function fcPredecodeAhead(idx){      // 開始位置から先読み分＋重要区間を復号済みにする（初回再生の止まり対策。待たない版）
+  if (!FC.cw || idx == null) return Promise.resolve(0);
+  const frameBytes = Math.max(1, FC.cw * FC.ch * 4);
+  FC.decCapBytes = Math.max(FC.decCapBytes, frameBytes * 40);
+  const idxs = [];
+  for (let d = -3; d <= fcAheadCount(); d++) idxs.push(idx + d);
+  const cr = criticalRange();
+  if (cr) {
+    const c0 = Math.max(0, fcIdxOf(cr[0])), c1 = fcIdxOf(cr[1]);
+    FC.decCapBytes = Math.max(FC.decCapBytes, frameBytes * Math.min(96, Math.max(40, c1 - c0 + 1 + fcAheadCount())));
+    for (let i = c0; i <= c1 && idxs.length < 160; i++) idxs.push(i);
+  }
+  return fcDecodeMany(idxs);
+}
+async function fcPredecodeInitial(idx){      // 初期表示時点で先読みを済ませてから再生可能にする（JPEG方式・構築完了時）
+  return fcPredecodeAhead(idx);
+}
 function fcDeleteEntry(idx){      // キャッシュコマの削除は容量・復号済み画像も含めて一括で行う（残すと容量の二重計上や、再保存後に古い画を使う経路になる）
   const e = FC.map.get(idx);
   if (e) { FC.bytes -= e.bytes; FC.map.delete(idx); }
@@ -854,6 +1010,7 @@ function fcStore(idx, entry){
   entry.seq = videoSeq;      // どの動画のコマかを各コマにも付ける（描く直前に確認し、前の動画のコマを描かないための二重の守り）
   if (FC.map.has(idx)) fcDeleteEntry(idx);      // 差し替え時は旧コマの復号済み画像も捨てる（古い画が新しい番号の画として描かれるのを防ぐ）
   FC.map.set(idx, entry); FC.bytes += entry.bytes;
+  if (srcIsMjpeg()) return;      // JPEG方式のBlobは S.src が保持する原本への参照で、追い出してもメモリは空かず区間内コマを失うだけなので消さない
   while (FC.bytes > FC.capBytes && FC.map.size > 1) {      // 上限を超えたら古いものから捨てる（表示中のコマと重要区間のコマは残す。重要区間は最初に構築するため、単純な古い順では真っ先に捨てられてしまう）
     let k = null; for (const kk of FC.map.keys()) { if (kk !== idx && !(paintSrc && paintSrc.idx === kk) && !inCritical(idxCenter(kk))) { k = kk; break; } }
     if (k == null) break;      // 捨てられるコマが無ければ上限超過を許容する（表示中コマだけが候補だと、回し続けても進まず無限ループになる）
@@ -878,7 +1035,7 @@ async function fcCapture(el, idx, canvas, gen0, pt0, kind){      // kind='fast' 
   // 提示が遅れて1コマ前の画のまま保存されると、その番号のコマは表示されずに
   // 飛ばされる（コマ送り側は提示時刻が同じコマを「格子が細かい」とみなして
   // 次へ進むため）。保存しなければそのコマはシーク表示に回り、正しく表示される
-  // （2026-12-16 f_1w_CIMG2485.MP4。キーフレームが先頭の1つだけの動画では、
+  // （2026-12-16 参考動画K-f_1w.MP4。キーフレームが先頭の1つだけの動画では、
   // 離れた位置へのシーク提示が iPad で遅れ、読み込みごとに遅れ方が変わる）
   const ptOff = Math.abs(pt - idx / Math.max(1, S.fps || 30)) > 0.9 / Math.max(1, S.fps || 30);
   // 高速復号の画は、要求時刻を含む実コマそのものである。カメラの実コマ間隔
@@ -908,7 +1065,7 @@ async function fcCapture(el, idx, canvas, gen0, pt0, kind){      // kind='fast' 
   if (mean != null && mean > 25) lastGoodMean = mean;
   let shift = [0, 0];
   if (S.stab && S.stab.enabled && S.stab.ref && S.stab.ok) {      // スタビライズ有効時にキャッシュ描画でも同じずらし量を使えるよう、保存時に測っておく（無効時は推定自体を行わず構築を速くする）
-    try { const v = estShift(grabSmall(el).g); shift = [Math.max(-(S.stab.mxAll || 0), Math.min(S.stab.mxAll || 0, v[0])), Math.max(-(S.stab.myAll || 0), Math.min(S.stab.myAll || 0, v[1]))]; } catch (e) {}
+    try { const v = estShift(grabSmall(el).g); shift = clampShift(v, S.stab.mxAll || 0, S.stab.myAll || 0); } catch (e) {}
   }
   // JPEG化に上限を付ける。メモリ圧迫時に toBlob のコールバックが戻らないと、
   // 構築処理全体がそのコマで止まり、診断が「構築中」のまま進まなくなる
@@ -930,14 +1087,15 @@ function fcDecodedSync(idx){      // 復号済みなら同期的に返す（キ�
   if (hit) { FC.decoded.delete(idx); FC.decoded.set(idx, hit); }
   return hit || null;
 }
-function fcPredecode(idx){      // 現在コマの前後数コマを先に復号しておく（キー入力時は同期描画になる）
+function fcPredecode(idx){      // 現在コマの手前と、開始位置から先読み分（16〜24コマ）を先に復号しておく（初回再生で止まらないため。キー入力時は同期描画になる）
   const seenPt = new Set();      // 同じ提示時刻の繰り返しスロットは同じ画なので復号しない（再生中の構築から呼ばれると実コマの復号と競合するため）
-  for (let d = -3; d <= 3; d++) {
+  let started = 0;
+  for (let d = -3; d <= fcAheadCount(); d++) {
     const i = idx + d, e = FC.map.get(i);
     if (!e || e.dup) continue;
     if (e.pt != null && seenPt.has(e.pt)) continue;
     if (e.pt != null) seenPt.add(e.pt);
-    if (!FC.decoded.has(i) && !FC.decoding.has(i) && !(e.decodeNgUntil > Date.now())) fcDecode(i);      // 復号が時間切れになったコマを繰り返し復号し直して、メモリ・デコーダを圧迫しない
+    if (!FC.decoded.has(i) && !FC.decoding.has(i) && !(e.decodeNgUntil > Date.now())) { if (++started > 6) { const ii = i; setTimeout(() => { if (FC.map.has(ii) && !FC.decoded.has(ii)) fcDecode(ii); }, started * 8); } else fcDecode(i); }      // 復号が時間切れになったコマを繰り返し復号し直して、メモリ・デコーダを圧迫しない。一度に大量の復号を始めず少しずらす
   }
 }
 function fcDecode(idx){      // キャッシュのJPEGを描画できる画像へ復号する（復号済みはLRUで保持）
@@ -977,8 +1135,18 @@ async function fcDecodeInnerOnce(idx){
   if (entry.seq !== seq) { fcDeleteEntry(idx); return null; }      // 前の動画のコマは復号も描画もしない
   let img = null;
   try {
-    if (typeof createImageBitmap === 'function') img = await createImageBitmap(entry.blob);
-    else throw new Error('no createImageBitmap');
+    if (typeof createImageBitmap === 'function') {
+      if (entry.kind === 'mjpeg' && FC.cw && FC.ch && ((S.src && S.src.rotation) || FC.cw < S.vw || FC.ch < S.vh)) {
+        // 原寸Blobは保持したまま、表示用復号だけキャッシュ寸法へ縮小する（復号済みメモリと復号時間を抑える）。
+        // 回転が必要な場合も、回転前の寸法（横向きなら縦横入れ替え）へ縮小してから下で回転する。
+        // 以前は回転時に原寸（最大2K級）を毎コマ復号していたため、2台同時使用等で復号が
+        // 再生に追いつかずコマが飛び、待ち上限でエラーになった（2026-12-24 実機報告）
+        const rot0 = ((S.src && S.src.rotation || 0) % 360 + 360) % 360, side0 = rot0 % 180 !== 0;
+        try { img = await createImageBitmap(entry.blob, { resizeWidth: side0 ? FC.ch : FC.cw, resizeHeight: side0 ? FC.cw : FC.ch, resizeQuality: 'medium' }); }
+        catch (e) { img = null; }
+      }
+      if (!img) img = await createImageBitmap(entry.blob);
+    } else throw new Error('no createImageBitmap');
   } catch (e) {
     img = await new Promise(res => {
       const url = URL.createObjectURL(entry.blob), im = new Image();
@@ -987,7 +1155,30 @@ async function fcDecodeInnerOnce(idx){
       im.src = url;
     });
   }
-  if (!img) return null;
+  if (img && entry.kind === 'mjpeg' && ((S.src && S.src.rotation) || img.width !== FC.cw || img.height !== FC.ch)) {
+    // 回転適用と表示寸法への縮小をここで行い、以後の描画は通常キャッシュと同じ扱いにする
+    try {
+      const cv = document.createElement('canvas'); cv.width = FC.cw; cv.height = FC.ch;
+      const cx = cv.getContext('2d'), rot = ((S.src && S.src.rotation || 0) % 360 + 360) % 360, side = rot % 180 !== 0;
+      const dw = side ? FC.ch : FC.cw, dh = side ? FC.cw : FC.ch;
+      cx.fillStyle = '#000'; cx.fillRect(0, 0, FC.cw, FC.ch);
+      cx.translate(FC.cw / 2, FC.ch / 2); cx.rotate(rot * Math.PI / 180);
+      cx.drawImage(img, -dw / 2, -dh / 2, dw, dh);
+      if (img.close) { try { img.close(); } catch (e) {} }
+      img = cv;
+    } catch (e) {}
+  }
+  if (img && entry.kind === 'mjpeg') {      // sig/shiftは遅延計算（登録時に全フレームを測らない）
+    if (!entry.sig) { try { entry.sig = fcSigOf(img); } catch (e) {} }
+    if (entry.shift == null) {
+      entry.shift = [0, 0];
+      if (S.stab && S.stab.enabled && S.stab.ref && S.stab.ok) {
+        try { const v = estShift(grabSmall(img).g); entry.shift = clampShift(v, S.stab.mxAll || 0, S.stab.myAll || 0); } catch (e) {}
+      }
+    }
+  }
+  if (!img) { entry.decodeFailed = true; return null; }      // 復号できないコマの印（再生ではそのコマだけ飛ばして続け、再生全体を止めない）
+  entry.decodeFailed = false;
   if (seq !== videoSeq || FC.map.get(idx) !== entry) { try { if (img.close) img.close(); } catch (e) {} return null; }      // 復号中に動画が替わった／コマが差し替わったら捨てる（古い画を新しいコマ番号の画として保持しない）
   const oldImg = FC.decoded.get(idx);
   if (oldImg && oldImg !== img) { FC.decBytes -= FC.cw * FC.ch * 4; try { if (oldImg.close) oldImg.close(); } catch (e) {} }      // 置換時は旧画像を閉じて容量も差し引く（二重計上で先読み済みコマを追い出さない）
@@ -1080,8 +1271,7 @@ async function fcBuild(gen, range){      // ワンスイング区間を背景で
     // 高速復号を使っていたため、提示確認が取れず未確認のままの動画
     // （参考動画A-f.MOV）では1コマずつのシーク構築になり、
     // 構築が再生速度に追いつかずカクカクし、診断も「構築中」のままだった
-    if (missing.length && typeof decodeAt === 'function' && ('VideoDecoder' in window) &&
-        !(S.file && S.file.size > 600 * 1024 * 1024)) {
+    if (missing.length && frameFastAvailable()) {
       FC.buildMode = 'fast'; FC.note = '構築中(高速)';
       const verifyEl = (typeof decodeVerifiedForFile === 'function' && decodeVerifiedForFile()) ? null : await ensureFcEl(url);
       if (gen !== FC.gen || seq !== videoSeq) return;
@@ -1140,7 +1330,7 @@ async function fcBuild(gen, range){      // ワンスイング区間を背景で
       if (present >= FC.total * 0.9 && criticalOk) {
         FC.builtRange = range;
         FC.note = present >= FC.total ? '' : '一部のみ取得';
-        fcPredecode(fcIdxOf(previewTarget));
+        fcPredecodeAhead(fcIdxOf(previewTarget));      // 構築完了時点で開始位置から先読み分＋重要区間を復号済みにし、初回再生で止まらないようにする
         if (!playing && !playStarting && !previewBusy && previewNext === null && !stepQueue.length) { try { paint(); } catch (e) {} }      // コマ操作中は背景再描画しない（要素の古い画で表示が戻らないように。診断は次の描画で更新される）      // 構築完了を診断表示へ反映する
         return;
       }
@@ -1183,7 +1373,7 @@ async function fcBuild(gen, range){      // ワンスイング区間を背景で
       try { await seek(tt, el); } catch (e) { continue; }
       let info = await framePresentedInfo(el, tt, 300, true);
       // 提示が目的コマより手前で遅れている場合は、もう少し待つ。キーフレームが
-      // 先頭の1つだけの動画（f_1w_CIMG2485.MP4）では、離れた位置へのシークは
+      // 先頭の1つだけの動画（参考動画K-f_1w.MP4）では、離れた位置へのシークは
       // 先頭から復号し直すため iPad で提示が300msを超えることがあり、そのまま
       // 見切ると1コマ前の画がこの番号で保存されて、そのコマが飛ばされる。
       // 読み込みごとに遅れ方が変わるため「読み込み直すと大丈夫」にもなる
@@ -1221,7 +1411,7 @@ async function fcBuild(gen, range){      // ワンスイング区間を背景で
         if (cr2) for (let i = Math.max(i0, fcIdxOf(cr2[0])); i <= Math.min(i1, fcIdxOf(cr2[1])); i++) if (!cacheEntryUsable(i, fps)) { criticalOk = false; break; }
         if (present >= FC.total * 0.9 && criticalOk) { FC.builtRange = range; FC.note = present >= FC.total ? '' : '一部のみ取得'; }
         else { FC.builtRange = ''; FC.note = '一部のみ取得'; FC.retryAt = Date.now() + 10000; }
-        fcPredecode(fcIdxOf(previewTarget));      // 最初のコマ送りから同期描画になるよう現在位置周辺を復号しておく
+        fcPredecodeAhead(fcIdxOf(previewTarget));      // 構築完了時点で開始位置から先読み分＋重要区間を復号済みにし、初回再生で止まらないようにする
         if (!playing && !playStarting && !previewBusy && previewNext === null && !stepQueue.length) { try { paint(); } catch (e) {} }      // コマ操作中は背景再描画しない（要素の古い画で表示が戻らないように。診断は次の描画で更新される）      // 構築完了を診断表示へ反映する
       }
     }
@@ -1257,7 +1447,7 @@ function fcPauseForPlay(){      // プレビュー再生の前にフレームキ
   FC.decoding.clear(); FC.decBytes = FC.decoded.size * FC.cw * FC.ch * 4;
   const cr = criticalRange(); if (cr) fcPredecode(fcIdxOf((cr[0] + cr[1]) / 2));
 }
-function fcPauseForOperation(ms, force){      // リサイズ・コマ送り・シークを優先し、シーク構築と構築用デコーダを止める。保存済みJPEGと復号済み画像は残すので、再開時は不足分だけ構築する。止めないと、キーフレームが先頭だけの動画では構築側のシークと操作側の提示・静止画取得が競合し、スライダーが遅れて付いてきても画が変わらないことがある（2026-12-16 LaLa-f_1w_CIMG2485.MP4）。一方、高速復号構築は連続復号でシーク競合が無く、コマ送りのたびに止めて再開を800ms遅らせると、録画動画ではキャッシュがそろう前に次のコマ送りが来て永遠にそろわず、毎回シーク提示待ちでカクカクする（2026-12-17 報告）。そのため高速復号構築は止めず、JPEG化の滞留だけ絞る（fcBuild 側）。静止画取得・デコーダ起こしのように要素の提示を最優先する場面だけ force で止める
+function fcPauseForOperation(ms, force){      // リサイズ・コマ送り・シークを優先し、シーク構築と構築用デコーダを止める。保存済みJPEGと復号済み画像は残すので、再開時は不足分だけ構築する。止めないと、キーフレームが先頭だけの動画では構築側のシークと操作側の提示・静止画取得が競合し、スライダーが遅れて付いてきても画が変わらないことがある（2026-12-16 参考動画K-f_1w.MP4）。一方、高速復号構築は連続復号でシーク競合が無く、コマ送りのたびに止めて再開を800ms遅らせると、録画動画ではキャッシュがそろう前に次のコマ送りが来て永遠にそろわず、毎回シーク提示待ちでカクカクする（2026-12-17 報告）。そのため高速復号構築は止めず、JPEG化の滞留だけ絞る（fcBuild 側）。静止画取得・デコーダ起こしのように要素の提示を最優先する場面だけ force で止める
   if (FC.building && FC.buildMode === 'fast' && !force) return;
   if (FC.building || FC.el) {
     FC.gen++; FC.building = false; FC.buildMode = '';
@@ -1287,8 +1477,8 @@ let previewGen = 0, previewLoopPromise = null, previewAbandonedGen = -1;      //
 // - キー・スライダーが必ず効くことを最優先し、確認できない場合も上限時間で見切って
 //   目標コマとして描く（表示コマ番号は進め、提示時刻は未確認として次回数え直す）。
 const fpsNow = () => Math.max(1, S.fps || 30);
-const idxCenter = idx => Math.min(Math.max(0, S.dur - 0.001), Math.max(0, (idx + 0.5) / fpsNow()));      // コマ番号の中央の時刻（シーク先。コマの開始ちょうどだと前のコマが提示されることがある）
-const clampIdx = idx => Math.min(Math.max(0, Math.floor(Math.max(0, S.dur - 0.001) * fpsNow() + 1e-6)), Math.max(0, idx));
+const idxCenter = idx => Math.min(Math.max(0, S.dur - 0.001), Math.max(0, srcIsMjpeg() ? mjpegTimeOfIdx(idx) + 0.25 / fpsNow() : (idx + 0.5) / fpsNow()));      // コマ番号の中央の時刻（シーク先。コマの開始ちょうどだと前のコマが提示されることがある）。JPEG方式は実フレームのpts基準
+const clampIdx = idx => Math.min(srcIsMjpeg() ? mjpegMaxIdx() : Math.max(0, Math.floor(Math.max(0, S.dur - 0.001) * fpsNow() + 1e-6)), Math.max(0, idx));
 function syncShown(){      // 表示コマ番号が未確定・未確認のときに、いま画面に出ている画から数え直す
   if (paintSrc && paintSrc.seq !== videoSeq) paintSrc = null;      // 前の動画の表示画像を基準にコマ送りしない
   if (paintSrc && paintSrc.idx != null) {
@@ -1297,7 +1487,11 @@ function syncShown(){      // 表示コマ番号が未確定・未確認のと�
     if (paintSrc.sig) shownSig = paintSrc.sig;
     return shownIdx;
   }
-  const fps = fpsNow(), pt = presentedOf(video);
+  const fps = fpsNow(), pt = srcIsMjpeg() ? null : presentedOf(video);
+  if (srcIsMjpeg()) {      // JPEG方式の基準は表示コマ番号だけ（動画要素の提示記録は使わない）
+    if (shownIdx == null) { shownIdx = clampIdx(fcIdxOf(previewTarget)); const e = FC.map.get(shownIdx); shownPt = e ? e.pt : null; shownSig = e ? e.sig : null; }
+    return shownIdx;
+  }
   if (shownStale && shownIdx != null) return shownIdx;      // 古い画を見送って画面のコマが未描画の間は、要素に残った提示記録（フィニッシュ等）を基準にしない。表示コマ番号（開始位置等）からコマ操作を続ける（2026-12-14「コマ送りすると最終フレームの数フレーム前に飛びます。スライダーも一番最後に移動します」）
   if (shownIdx == null) {
     if (pt != null && Math.abs(pt - previewTarget) <= 2.5 / fps) { shownIdx = clampIdx(Math.floor(pt * fps + 1e-4)); shownPt = pt; }
@@ -1311,7 +1505,8 @@ function syncShown(){      // 表示コマ番号が未確定・未確認のと�
   return shownIdx;
 }
 let fpsLearnCand = 0, fpsLearnN = 0;      // fps学習の候補値と連続確認回数。1回の長い間隔だけで格子を作り直さないため
-function learnFpsFromInterval(moved, ptAfter){      // 1コマ分の提示時刻の移動量から、S.fps が実fpsより大きく外れている場合だけ寄せ直す。格子が変わるので表示コマ番号も新しい格子で数え直す
+function learnFpsFromInterval(moved, ptAfter){ if (srcIsMjpeg()) return false;      // JPEG方式はpts基準の格子を保ち、キャッシュ登録を捨てない
+  // 1コマ分の提示時刻の移動量から、S.fps が実fpsより大きく外れている場合だけ寄せ直す。格子が変わるので表示コマ番号も新しい格子で数え直す
   if (S.dupSuspected) return false;      // 重複スロットが確認できた動画は、格子を保ったまま重複飛ばし・キャッシュ再生で扱う。ここでfpsを寄せるとキャッシュが丸ごと捨てられ（画面収録 2026-12-17 10.16.10.mov：コマ送り中にfps=59.94→37.59、fc=217/229→0/144）、以後はシーク待ちでカクカクする
   if (!(moved > 0) || ptAfter == null) return false;
   const fps = fpsNow();
@@ -1340,23 +1535,23 @@ function learnFpsFromInterval(moved, ptAfter){      // 1コマ分の提示時刻
 }
 function paintCacheIdx(idx, entry, img){      // 確認済みのキャッシュのコマを確定表示にする
   FC.map.delete(idx); FC.map.set(idx, entry);      // 使ったコマを新しいものとして扱う（上限で捨てられにくくする）
-  const painted = commitDisplay(idx, img, { shift:entry.shift, pt:entry.pt, sig:entry.sig });
+  const painted = commitDisplay(idx, img, { shift:entry.shift, pt:entry.pt, sig:entry.sig, kind:entry.kind });
   fcPredecode(idx);      // 前後数コマを先に復号し、次のキー入力を同期描画にする
   return painted;      // 描けなかった場合は呼び出し側でシーク・静止画取得へ回す（番号とスライダーだけ進めない）
 }
 async function paintExactStill(idx, gen, shouldAbort){      // 目標コマちょうどの画を、提示時刻を確認して控えた静止画で描く。要素の提示記録が凍っている／描画ガードで見送られた場合の最終取得経路
   const seq = videoSeq, tt = idxCenter(idx);
   if ((gen != null && gen !== previewGen) || (shouldAbort && shouldAbort())) return false;
-  fcPauseForOperation(800, true);      // 静止画取得用デコーダとキャッシュ構築を競合させない
+  if (!srcIsMjpeg()) fcPauseForOperation(800, true);      // 静止画取得用デコーダとキャッシュ構築を競合させない
   const still = await captureStillAt(tt, seq, idx, gen, true);
   if (seq !== videoSeq || (gen != null && gen !== previewGen) || (shouldAbort && shouldAbort())) return false;
   if (!still || still.idx !== idx) return false;
-  const painted = commitDisplay(still.idx, still.img, { scale:still.img.width / Math.max(1, S.vw), shift:still.shift, pt:still.pt, sig:still.sig, initial:true, tt });
-  if (painted && initialAlignPending) alignInitialStill(tt, paintSrc, seq);      // 要素側の位置合わせは裏で続け、確認できたら通常描画へ戻す
+  const painted = commitDisplay(still.idx, still.img, { scale:still.img.width / Math.max(1, S.vw), shift:still.shift, pt:still.pt, sig:still.sig, initial:true, tt, kind:srcIsMjpeg() ? 'mjpeg' : null });
+  if (painted && initialAlignPending && !srcIsMjpeg()) alignInitialStill(tt, paintSrc, seq);      // 要素側の位置合わせは裏で続け、確認できたら通常描画へ戻す
   return painted;
 }
 async function recoverPreviewFrame(tt, shouldAbort){      // 一時停止中のシークで提示が凍った要素を起こす。少し先へ寄せて短く再生し、止めて目標へ戻す。キャンバスは描き直さないので再生の動きは画面に出ない
-  if (playing) return false;
+  if (playing || srcIsMjpeg()) return false;      // JPEG方式では動画要素を起こさない
   fcPauseForOperation(800, true);
   const seq = videoSeq, fps = fpsNow();
   const aborted = () => seq !== videoSeq || playing || (shouldAbort && shouldAbort());
@@ -1384,6 +1579,23 @@ async function tryCacheStep(fromIdx, dir, targetIdx, gen){      // フレーム�
   const entry = FC.map.get(targetIdx);
   if (!entry) return { done:false };
   if (entry.seq !== videoSeq) { fcDeleteEntry(targetIdx); return { done:false }; }      // 前の動画のコマは描かず、シーク経路で今の動画のコマを表示する
+  if (entry.kind === 'mjpeg') {      // JPEGフレームそのものが目標コマ。pts間隔・署名判定で飛ばさず、ちょうどその実コマを描く
+    let idxM = targetIdx, entryM = entry;
+    while (entryM && entryM.dup) {      // 重複格子（ptsの空きを埋めた同じ画）は実コマではないため、指示方向の次の実コマまで進める（1回でちょうど1実コマ）
+      idxM += dir;
+      if (idxM < 0 || idxM > clampIdx(idxM)) { previewT = previewTarget = idxCenter(fromIdx); return { done:true, verified:true }; }
+      entryM = FC.map.get(idxM);
+      if (!entryM || entryM.seq !== videoSeq) return { done:false };
+    }
+    if (entryM.decodeFailed) entryM.decodeFailed = false;      // コマ送りでは復号を試し直す（再生で飛ばしたコマも確認できる）
+    const imgM = fcDecodedSync(idxM) || await fcDecode(idxM);
+    if (gen !== previewGen) return { done:true, stale:true };
+    if (shownIdx !== fromIdx) return { done:true, verified:false };
+    if (FC.map.get(idxM) !== entryM) return { done:false };
+    if (!imgM) return { done:false };
+    if (!paintCacheIdx(idxM, entryM, imgM)) return { done:false };
+    return { done:true, verified:true, fromCache:true };
+  }
   if (entryIsBlack(entry)) { fcDeleteEntry(targetIdx); return { done:false }; }      // 黒いまま保存されたコマは描かず、シーク経路で取得し直す（補助線だけの真っ黒な画面を出さない）
   if (!entry.dup && entry.pt != null && Math.abs(entry.pt - targetIdx / fps) > 0.9 / fps) return { done:false };      // 重複スロットは提示時刻が離れていてもその時刻の画であり、下の同じ提示時刻の飛ばしで処理する      // 1コマ分ずれたキャッシュ（提示遅れで前の画が入ったもの）を使うと、そのコマが飛ばされるため、0.9コマ分を超えたらシークで確認する      // 番号と提示時刻が食い違うキャッシュは、別コマの画をこの番号で描かないよう使わない
   { const behind = entry.kind === 'fast' ? null : FC.map.get(fromIdx - dir);      // 提示時刻は目標コマでも、画自体が1つ後ろのコマのまま保存されたキャッシュは使わない（提示確認が目標を報告しても drawImage が前の画を返す環境があり、番号だけ進んで画が戻る。2026-12-17 報告）
@@ -1472,7 +1684,25 @@ async function tryCacheStep(fromIdx, dir, targetIdx, gen){      // フレーム�
   const verified = entry.pt != null && prevPt != null ? Math.round((entry.pt - prevPt) * fps) === dir : true;      // 提示時刻の移動量がちょうど1コマ分であることを確認済みとして扱う
   return { done:true, verified, fromCache:true };
 }
-async function seekStep(fromIdx, n, gen, seekTt0){      // シークで目標コマへ移り、提示時刻の移動量がちょうど指示分であることを確認してから描く
+async function seekStep(fromIdx, n, gen, seekTt0){      // JPEG方式では動画要素をシークせず、目標コマのJPEGフレームを直接描く
+  if (srcIsMjpeg()) {
+    let targetIdxM = clampIdx(fromIdx + n);
+    if (targetIdxM === fromIdx) { previewT = previewTarget = idxCenter(fromIdx); return { verified:true }; }
+    while (FC.map.get(targetIdxM) && FC.map.get(targetIdxM).dup) {      // 重複格子に着地したら指示方向の実コマへ寄せる
+      const nx = clampIdx(targetIdxM + Math.sign(n));
+      if (nx === targetIdxM) break;
+      targetIdxM = nx;
+    }
+    const eM = FC.map.get(targetIdxM);
+    if (eM && eM.seq === videoSeq) {
+      const imgM = fcDecodedSync(targetIdxM) || await fcDecode(targetIdxM);
+      if (gen !== previewGen) return { stale:true };
+      if (imgM && paintCacheIdx(targetIdxM, eM, imgM)) return { verified:true, fromCache:true };
+    }
+    if (await paintExactStill(targetIdxM, gen)) return { verified:true, fromCache:true };
+    return { verified:false };
+  }
+  // シークで目標コマへ移り、提示時刻の移動量がちょうど指示分であることを確認してから描く
   const dir = Math.sign(n), fps = fpsNow();
   const targetIdx = clampIdx(fromIdx + n);
   if (targetIdx === fromIdx) { previewT = previewTarget = idxCenter(fromIdx); return { verified:true }; }      // 先頭・末尾ではこれ以上移動できない
@@ -1671,6 +1901,13 @@ async function showStep(n, gen){      // コマ操作1件分：表示コマ番�
   const dir = Math.sign(n), targetIdx = clampIdx(fromIdx + n);
   noteStepFitFreeze();      // 描画の前後で表示サイズを変えない
   if (targetIdx === fromIdx) { previewT = previewTarget = idxCenter(fromIdx); return { verified:true }; }
+  if (srcIsMjpeg()) {      // JPEG方式：キャッシュ（登録済みJPEG）から直接表示する。±10も同じ
+    if (Math.abs(n) === 1) {
+      const rM = await tryCacheStep(fromIdx, dir, targetIdx, gen);
+      if (rM.done) return rM;
+    }
+    return seekStep(fromIdx, n, gen);
+  }
   if (initialAlignPending) {
     // 要素の画が初期静止画の位置に合ったと確認できるまでは、要素をシークして描く
     // 経路を使わない。提示時刻が目標コマを報告しても画自体はフィニッシュのままの
@@ -1726,6 +1963,18 @@ async function showStep(n, gen){      // コマ操作1件分：表示コマ番�
 }
 async function showSeek(tt, gen){      // スライダー等の通常シーク：最新の指示位置を描き、表示コマ番号をそのコマに合わせる
   const fps = fpsNow(), idx = fcIdxOf(tt);
+  if (srcIsMjpeg()) {      // JPEG方式：登録済みJPEGフレームから直接表示する（動画要素へ落とさない）
+    const eM = FC.map.get(idx);
+    if (eM && eM.seq === videoSeq) {
+      const imgM = fcDecodedSync(idx) || await fcDecode(idx);
+      if (gen !== previewGen) return { stale:true };
+      if (imgM && paintCacheIdx(idx, eM, imgM)) { previewT = previewTarget = tt; updateTimeUI(); return { verified:true, fromCache:true, tt }; }
+    }
+    if (await paintExactStill(idx, gen)) { previewT = previewTarget = tt; updateTimeUI(); return { verified:true, fromCache:true, tt }; }
+    if (gen !== previewGen) return { stale:true };
+    shownStale = true; updateTimeUI();
+    return { verified:false, fromCache:false, tt };
+  }
   if (initialAlignPending) {
     const ce = FC.map.get(idx);      // 提示時刻が一致するキャッシュコマは位置合わせ未完了でも使える（静止画取得の遅さを避ける）
     if (ce && ce.seq === videoSeq && !entryIsBlack(ce) && ce.pt != null && (ce.dup || Math.abs(ce.pt - idx / fps) <= 0.9 / fps) && (ce.kind === 'fast' || sigFarMatchIdx(ce.sig, idx, false) == null)) {
@@ -1851,10 +2100,30 @@ async function showSeek(tt, gen){      // スライダー等の通常シーク�
   fcPredecode(shownIdx);
   return { verified: ptOk, fromCache:false, tt };
 }
-async function captureStillAt(t, seq, exactIdx, gen, fast){      // exactIdx を指定した場合は、そのコマの表示区間内の提示時刻の画だけを受け入れる（コマ送りで1コマちょうど移動したことを保証するため）。fast はコマ操作中の取得で、待ち上限を短くして通常シーク確認へ早く回す      // 専用の動画要素で目的位置のコマを1枚だけ控える。受け入れるのは rVFC の提示時刻（mediaTime）が目的コマの範囲内にあると確認できた画だけなので、解析でシークしたフィニッシュ等の画が混入することはない。プレビュー要素の提示記録が凍っていても、こちらは新規要素で提示を取り直す
-  if (!S.url || !S.vw || !S.vh) return null;
+async function captureStillAt(t, seq, exactIdx, gen, fast){      // JPEG方式ではJPEGフレームから直接控える（下の分岐）
+  // exactIdx を指定した場合は、そのコマの表示区間内の提示時刻の画だけを受け入れる（コマ送りで1コマちょうど移動したことを保証するため）。fast はコマ操作中の取得で、待ち上限を短くして通常シーク確認へ早く回す      // 専用の動画要素で目的位置のコマを1枚だけ控える。受け入れるのは rVFC の提示時刻（mediaTime）が目的コマの範囲内にあると確認できた画だけなので、解析でシークしたフィニッシュ等の画が混入することはない。プレビュー要素の提示記録が凍っていても、こちらは新規要素で提示を取り直す
+  if ((!S.url && !srcIsMjpeg()) || !S.vw || !S.vh) return null;
   const fps = fpsNow(), idx = clampIdx(fcIdxOf(t)), frameStart = idx / fps;
-  if (exactIdx != null && typeof decodeAt === 'function' && ('VideoDecoder' in window) && !S.rtExport &&
+  if (srcIsMjpeg()) {
+    const fi = mjpegFrameForIdx(exactIdx != null ? exactIdx : idx);
+    if (fi < 0) return null;
+    const sc0 = Math.min(1, 1920 / Math.max(S.vw, S.vh));
+    const cv = document.createElement('canvas');
+    cv.width = Math.max(2, Math.round(S.vw * sc0)); cv.height = Math.max(2, Math.round(S.vh * sc0));
+    let gotStill = null;
+    const got = await decodeAt([S.src.ptsSec[fi]], async (src, k, ptActual) => {
+      if (src._gsaDecodeFailed) return;
+      const cctx = cv.getContext('2d'); cctx.fillStyle = '#000'; cctx.fillRect(0, 0, cv.width, cv.height);
+      cctx.drawImage(src, 0, 0, cv.width, cv.height);
+      const sig = fcSigOf(cv);
+      let shift = [0, 0];
+      if (S.stab && S.stab.enabled && S.stab.ref && S.stab.ok) { try { const v = estShift(grabSmall(cv).g); shift = clampShift(v, S.stab.mxAll || 0, S.stab.myAll || 0); } catch (e) {} }
+      gotStill = { img:cv, pt:ptActual, idx:exactIdx != null ? exactIdx : mjpegIdxOfFrame(fi), sig, shift, mean:sigMean(sig), far:false, exact:true };
+    }, () => seq !== videoSeq || (gen != null && gen !== previewGen), { outW:cv.width, outH:cv.height, verifyEl:null });
+    if (seq !== videoSeq) return null;
+    return (got >= 1 && gotStill) ? gotStill : null;
+  }
+  if (exactIdx != null && frameFastAvailable() && !S.rtExport &&
       typeof decodeVerifiedForFile === 'function' && decodeVerifiedForFile() &&
       !(S.file && S.file.size > 250 * 1024 * 1024)) {
     // 向き確認済みの高速復号では、復号した画自体が提示時刻を持つため、要素の
@@ -1870,7 +2139,7 @@ async function captureStillAt(t, seq, exactIdx, gen, fast){      // exactIdx を
         cctx.drawImage(src, 0, 0, cv.width, cv.height);
         const sig = fcSigOf(cv);
         let shift = [0, 0];
-        if (S.stab && S.stab.enabled && S.stab.ref && S.stab.ok) { try { const v = estShift(grabSmall(cv).g); shift = [Math.max(-(S.stab.mxAll || 0), Math.min(S.stab.mxAll || 0, v[0])), Math.max(-(S.stab.myAll || 0), Math.min(S.stab.myAll || 0, v[1]))]; } catch (e) {} }
+        if (S.stab && S.stab.enabled && S.stab.ref && S.stab.ok) { try { const v = estShift(grabSmall(cv).g); shift = clampShift(v, S.stab.mxAll || 0, S.stab.myAll || 0); } catch (e) {} }
         gotStill = { img:cv, pt:ptActual, idx:clampIdx(Math.floor(ptActual * fps + 1e-4)), sig, shift, mean:sigMean(sig), far:false, exact:true };
       }, () => seq !== videoSeq || (gen != null && gen !== previewGen), { outW:cv.width, outH:cv.height, verifyEl:null });
       if (seq === videoSeq && got >= 1 && gotStill && gotStill.idx === exactIdx && !(gotStill.mean != null && gotStill.mean < 2)) return gotStill;
@@ -1900,7 +2169,7 @@ async function captureStillAt(t, seq, exactIdx, gen, fast){      // exactIdx を
     if (farIdx != null) fcDeleteEntry(farIdx);
     let shift = [0, 0];
     if (S.stab && S.stab.enabled && S.stab.ref && S.stab.ok) {      // スタビライズ有効時は、この静止画自身からずらし量を測る（プレビュー要素はまだフィニッシュ付近にいることがあるため、その画で測ってはいけない）
-      try { const v = estShift(grabSmall(canvas).g); shift = [Math.max(-(S.stab.mxAll || 0), Math.min(S.stab.mxAll || 0, v[0])), Math.max(-(S.stab.myAll || 0), Math.min(S.stab.myAll || 0, v[1]))]; } catch (e) {}
+      try { const v = estShift(grabSmall(canvas).g); shift = clampShift(v, S.stab.mxAll || 0, S.stab.myAll || 0); } catch (e) {}
     }
     return { img:canvas, pt, idx:clampIdx(Math.floor(pt * fps + 1e-4)), sig, shift, mean:sigMean(sig), far:farIdx != null };
   };
@@ -1963,7 +2232,8 @@ function sigMeanDiff(a, b){      // 画の署名（32×18の輝度）の平均�
   return sum / a.length;
 }
 let alignToken = 0;
-async function alignInitialStill(t, stillSrc, seq){      // 初期表示の静止画を出している間に、プレビュー要素を開始位置へ合わせる。提示時刻で確認できてから通常描画へ切り替える。確認できない間は静止画を出し続ける（真っ黒にもフィニッシュにもならない）
+async function alignInitialStill(t, stillSrc, seq){ if (srcIsMjpeg()) { initialAlignPending = false; return; }      // JPEG方式は位置合わせ不要
+  // 初期表示の静止画を出している間に、プレビュー要素を開始位置へ合わせる。提示時刻で確認できてから通常描画へ切り替える。確認できない間は静止画を出し続ける（真っ黒にもフィニッシュにもならない）
   if (previewBusy || previewNext !== null || stepQueue.length) {      // コマ操作の処理中（showStep/showSeek の中）から呼ばれた場合は、ループ終了後に改めて試みる。即終了すると位置合わせ未完了が残り、以後のコマ送りが毎回静止画取得になる
     setTimeout(() => { if (seq === videoSeq && initialAlignPending && paintSrc === stillSrc) alignInitialStill(t, stillSrc, seq); }, 350);
     return;
@@ -2003,11 +2273,21 @@ async function showInitialStill(t){
   const still = await captureStillAt(t, seq);
   if (seq !== videoSeq || op0 !== userOpSeq) return { stale:true };      // 取得中にユーザーが操作していたら開始位置へ上書きしない
   if (!still) { initialAlignPending = false; return showAt(t); }      // 静止画を控えられなかった場合だけ従来のシーク表示に回す（描画側ガードで古い画は出さない）
-  paintSrc = { idx:still.idx, img:still.img, seq, scale:still.img.width / Math.max(1, S.vw), shift:still.shift, pt:still.pt, sig:still.sig, initial:true };
-  shownIdx = still.idx; shownPt = still.pt; shownSig = still.sig; shownStale = false; stalePt = null; stalePtN = -1; initialAlignPending = true;      // 要素の画が静止画と一致するまでは未確認として扱い、その間のコマ送り・シークも静止画で描く
+  paintSrc = { idx:still.idx, img:still.img, seq, scale:still.img.width / Math.max(1, S.vw), shift:still.shift, pt:still.pt, sig:still.sig, initial:true, kind:srcIsMjpeg() ? 'mjpeg' : null };
+  shownIdx = still.idx; shownPt = still.pt; shownSig = still.sig; shownStale = false; stalePt = null; stalePtN = -1; initialAlignPending = !srcIsMjpeg();      // JPEG方式は位置合わせ不要。MP4は要素の画が静止画と一致するまでは未確認として扱い、その間のコマ送り・シークも静止画で描く
   previewT = previewTarget = t;
+  if (srcIsMjpeg()) {
+    fcEnsure();
+    setPhase('初回再生の準備中…', 0.98, '開始位置から先のコマを復号しています。終わり次第、表示します。');
+    await fcPredecodeInitial(still.idx);      // 初期表示時点で開始位置から先読み分＋重要区間を復号済みにし、初回再生で止まらないようにする
+    if (seq !== videoSeq || op0 !== userOpSeq) return { stale:true };
+    fcResumeAt = 0;
+    try { fitView(); paint(); updateTimeUI(); } catch (e) { console.error(e); }
+    return { verified:true, fromCache:true, tt:t };
+  }
   fcResumeAt = Date.now() + 3000;      // プレビュー要素の位置合わせと競合しないよう、キャッシュ構築の開始は少し遅らせる（再開はタイマーの描画で行う）
   try { fitView(); paint(); updateTimeUI(); } catch (e) { console.error(e); }
+  fcPredecodeAhead(still.idx);      // 従来MP4でも、構築済み分は開始位置から先読み分＋重要区間を復号済みにして初回再生の止まりを減らす（構築順・待機方針は変えない）
   alignInitialStill(t, paintSrc, seq);      // 待たずに裏で合わせる。進捗表示は呼び出し側が消す
   return { verified:true, fromCache:true, tt:t };
 }
@@ -2080,7 +2360,7 @@ function enqueueStep(n){
   userOpSeq++; playRecoverGen++; playRecovering = false; playGen++; playStarting = false; syncPlayBtn();      // 開始待ち中のコマ操作は再生開始を取り消す（競合防止）      // ユーザーのコマ操作が来たら、コマ落ち復帰後の自動再開はしない
   if (S.rtExport) return Promise.resolve();                              // 実時間の書き出し中だけは、同じ動画要素を使っているため動かさない
   playEnded = false;      // コマ操作で位置を動かしたら「終わりまで再生した」状態ではなくなる（次の再生はその位置から）
-  if (playing) { stopPlay(); if (!(paintSrc && paintSrc.idx === shownIdx)) { shownIdx = clampIdx(fcIdxOf(previewT)); shownPt = presentedOf(video); shownSig = null; } }      // キャッシュ再生からの停止では表示中コマの番号・提示時刻をそのまま基準にする（動画要素の提示記録は止まった位置のもの）
+  if (playing) { stopPlay(); if (!(paintSrc && paintSrc.idx === shownIdx)) { shownIdx = clampIdx(fcIdxOf(previewT)); shownPt = srcIsMjpeg() ? ((FC.map.get(shownIdx) || {}).pt != null ? FC.map.get(shownIdx).pt : null) : presentedOf(video); shownSig = null; } }      // キャッシュ再生からの停止では表示中コマの番号・提示時刻をそのまま基準にする（動画要素の提示記録は止まった位置のもの）
   fcResumeAt = 0; fcEnsure(); fcPauseForOperation(800);      // キャッシュ構築を始め、シーク構築だけ止める（高速復号構築は続けて、コマ送り中にキャッシュをそろえる。初期表示直後の構築開始遅延も、操作が始まったら待たない）
   if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; } settleToken++;      // 前のコマの落ち着き確認を止める（その再シークと新しいシークが競合すると、古いフレームが描かれて前後して見える）
   noteStepFitFreeze();      // コマ送りの最中は表示サイズを変えない
@@ -2175,9 +2455,10 @@ async function playVideoElement(isCurrent){      // 動画要素の再生開始�
    キャッシュが不足する区間・60fps超・全区間モードでは従来の動画要素再生を使う */
 function cacheEntryUsable(idx, fps){
   const e = FC.map.get(idx);
+  if (e && e.kind === 'mjpeg') return e.seq === videoSeq;      // JPEGフレームはpts基準で登録済み（格子との差で使えない扱いにしない）
   return !!(e && e.seq === videoSeq && !entryIsBlack(e) && (e.dup || e.pt == null || Math.abs(e.pt - idx / fps) <= 0.9 / fps));      // 重複スロット（高速復号で確認済み）は提示時刻がスロット開始から離れていても、その時刻に表示される画として使える。数えないとキャッシュがそろわずキャッシュ再生に入れない
 }
-function cachePlayPossible(fps){ return fps <= 120 && !!FC.cw && !!FC.map.size; }      // キャッシュ再生の前提（120fps超・キャッシュ未構築では動画要素経路）。120fps録画を動画要素経路に落とすと、提示コマが表示リフレッシュより速くて重要区間の飛び判定と復帰停止（1コマ400ms表示）を繰り返し、書き出し（等間隔に並べ直して外部プレーヤーが再生）は滑らかなのにアプリ内だけギクシャクする（2026-12-17 報告）。重要区間は下の表示間隔で50fps相当へ落として全コマ表示する
+function cachePlayPossible(fps){ return (srcIsMjpeg() || fps <= 120) && !!FC.cw && !!FC.map.size; }      // JPEG方式はfps・区間モードによらず常にキャッシュ再生      // キャッシュ再生の前提（120fps超・キャッシュ未構築では動画要素経路）。120fps録画を動画要素経路に落とすと、提示コマが表示リフレッシュより速くて重要区間の飛び判定と復帰停止（1コマ400ms表示）を繰り返し、書き出し（等間隔に並べ直して外部プレーヤーが再生）は滑らかなのにアプリ内だけギクシャクする（2026-12-17 報告）。重要区間は下の表示間隔で50fps相当へ落として全コマ表示する
 function cachePlayReady(bounds, fps){
   if (!cachePlayPossible(fps)) return false;
   const i0 = fcIdxOf(bounds[0]), i1 = fcIdxOf(bounds[1]);
@@ -2200,7 +2481,15 @@ function cachePlayStartReady(bounds, fps, t){      // 全区間の完成を待�
   if (cr) for (let i = Math.max(iStart, fcIdxOf(cr[0])); i <= Math.min(iEnd, fcIdxOf(cr[1])); i++) if (!cacheEntryUsable(i, fps)) return false;
   return true;
 }
-function switchToVideoPlay(idx){ playing = false; playFromCache = false; previewT = previewTarget = idxCenter(idx); shownIdx = idx; startPlay(true); }      // キャッシュで進めなくなったときは、そのコマから動画要素経路＋コマ落ち復帰へ切り替える唯一の入口
+function switchToVideoPlay(idx){
+  if (srcIsMjpeg()) {      // JPEG方式では動画要素へ切り替えない。復号できないコマで止め、理由を出す
+    playing = false; playFromCache = false; previewT = previewTarget = idxCenter(idx); shownIdx = idx;
+    syncPlayBtn(); try { paint(); updateTimeUI(); } catch (e) {}
+    showError('JPEGフレームを復号できないため再生を止めました。「録画後の表示」を「MP4変換後表示」にして録画し直すか、別の動画を取り込んでください。', true);
+    return;
+  }
+  playing = false; playFromCache = false; previewT = previewTarget = idxCenter(idx); shownIdx = idx; startPlay(true);
+}      // キャッシュで進めなくなったときは、そのコマから動画要素経路＋コマ落ち復帰へ切り替える唯一の入口
 async function startCachePlay(gen0, t, bounds, fps){
   playFromCache = true; playStats.route = 'キャッシュ';
   fcResumeAt = 0; if (!FC.builtRange) FC.retryAt = 0;
@@ -2232,7 +2521,7 @@ async function startCachePlay(gen0, t, bounds, fps){
       if (!de) continue;      // まだ構築できていないスロットは数えず、その先の実コマを先読みする（構築が届いた時点で改めて呼ばれる）
       if (de.pt != null && seenPt.has(de.pt)) continue;      // 繰り返しスロット（重複印の有無によらない）
       if (de.pt != null) seenPt.add(de.pt);
-      if (de.dup || entryIsBlack(de)) continue;      // 重複スロット・黒コマは描かないため復号しない（同じ画のJPEG復号で実コマと競合させない）
+      if (de.dup || entryIsBlack(de) || de.decodeFailed) continue;      // 重複スロット・黒コマ・復号失敗コマは描かないため復号しない（同じ画・失敗するJPEGの復号で実コマと競合させない。失敗コマは再生側で飛ばす）
       real++;
       if (FC.decoded.has(i)) { fcDecodedSync(i); continue; }      // 復号済みの先読みコマは使ったものとして順序を新しくし、追い出しの対象にしない
       if (FC.decoding.has(i)) { if (!decodeStarted.has(i)) { decodeStarted.set(i, nowMs); fresh++; flying++; } continue; }
@@ -2325,6 +2614,15 @@ async function startCachePlay(gen0, t, bounds, fps){
         if (now - nextDue > frameInterval(next) * 4) nextDue = now;
         const img = fcDecodedSync(next);
         if (!img) {
+          const eWait = FC.map.get(next);
+          if (srcIsMjpeg() && eWait && eWait.decodeFailed && !FC.decoding.has(next)) {
+            // 復号できないコマはそのコマだけ飛ばして再生を続ける（1コマの失敗で再生全体を
+            // エラー停止にしない。2026-12-24 実機報告）
+            playStats.skipped++; idx = next; waitingSince = null;
+            nextDue = now + frameInterval(idx);
+            decodeAhead(idx + 1, lastDrawnPt);
+            requestAnimationFrame(tickC); return;
+          }
           // 復号が間に合わない場合はコマを飛ばさず、時計をずらして待つ。
           // ただし復号が失敗・停滞し続ける場合に無期限に固まらないよう上限を付け、
           // 超えたらその位置から動画要素経路＋コマ落ち復帰へ切り替える
@@ -2333,7 +2631,7 @@ async function startCachePlay(gen0, t, bounds, fps){
           // 重要区間外で、まだ構築できていないコマは短く待って飛ばす（構築が
           // 再生に追いつくのを長く待つと、途中で一瞬止まって見えるため。
           // 重要区間のコマと、構築済みで復号待ちのコマは従来どおり待つ）
-          const waitLimit = (inCritical(idxCenter(next)) || cacheEntryUsable(next, fps)) ? 2000 : 600;      // 構築・復号が追いつかない場合も、180msで飛ばすと画が跳んでギクシャクするため、重要区間外でも待って順に表示する。ただし構築しても来ない・復号できない重要区間外のコマを2秒待つと画面が止まるため、その場合だけ上限を短くする（上限を超えた場合だけ下で飛ばす／切り替える）
+          const waitLimit = srcIsMjpeg() ? 10000 : ((inCritical(idxCenter(next)) || cacheEntryUsable(next, fps)) ? 2000 : 600);      // JPEG方式は動画要素へ切り替えられないため、復号が遅いだけでは止めず長く待つ（失敗が確定したコマは上で飛ばす）      // 構築・復号が追いつかない場合も、180msで飛ばすと画が跳んでギクシャクするため、重要区間外でも待って順に表示する。ただし構築しても来ない・復号できない重要区間外のコマを2秒待つと画面が止まるため、その場合だけ上限を短くする（上限を超えた場合だけ下で飛ばす／切り替える）
           if (now - waitingSince > waitLimit) {
             if (!inCritical(idxCenter(next)) && !cacheEntryUsable(next, fps)) {      // 重要区間外で構築しても来ないコマは、無期限に止まらず飛ばしてキャッシュ再生を続ける
               playStats.skipped++; idx = next; waitingSince = null;
@@ -2351,10 +2649,10 @@ async function startCachePlay(gen0, t, bounds, fps){
         if (waitingSince != null) { playStats.waitMs += now - waitingSince; waitingSince = null; }
         idx = next;
         const entry = FC.map.get(idx);
-        const a = performance.now(); const drawn = commitDisplay(idx, img, { shift:entry && entry.shift, pt:entry && entry.pt, sig:entry && entry.sig }); const ms = performance.now() - a;
+        const a = performance.now(); const drawn = commitDisplay(idx, img, { shift:entry && entry.shift, pt:entry && entry.pt, sig:entry && entry.sig, kind:entry && entry.kind }); const ms = performance.now() - a;
         if (!drawn) {      // 描けなかったコマは表示済みにしない（commitDisplay が番号も戻している）。重要区間は待って描き直し、区間外も次tickで同じコマから進める。lastDrawnPt も進めない（進めると描き直し対象が繰り返しスロットと誤認されて飛ばされる）
           if (waitingSince == null) { waitingSince = now; playStats.waits++; }
-          if (now - waitingSince > 2000) { switchToVideoPlay(idx); return; }
+          if (now - waitingSince > (srcIsMjpeg() ? 10000 : 2000)) { switchToVideoPlay(idx); return; }
           idx--; nextDue = now;
           requestAnimationFrame(tickC); return;
         }
@@ -2412,12 +2710,13 @@ async function startPlay(fromRecovery){
      （診断「キャッシュ構築中 fc=216/386」「fc=342/386」で一時停止表示のまま）。
      ダウンスイング〜インパクトは、動画要素経路ではコマ落ち復帰、キャッシュ経路では
      全コマ順表示で守る */
-  if (!fromRecovery && !cachePlayStartReady(bounds, fps, t) && fps <= 120 && S.rangeMode !== 'all' && !FC.unsupported) {
+  if (!fromRecovery && !srcIsMjpeg() && !cachePlayStartReady(bounds, fps, t) && fps <= 120 && S.rangeMode !== 'all' && !FC.unsupported) {
     fcResumeAt = 0; FC.retryAt = 0; fcBuildForPlay = true;
     FC.priorityIdx = fcIdxOf(t);      // 新しく始める構築は開始位置から先を先にそろえる。進行中の構築は作り直さない（作り直すと高速復号がファイル読み直しから始まり、かえって遅れる）
     fcEnsure();
   }
-  const useCachePlay = !fromRecovery && S.rangeMode !== 'all' && cachePlayStartReady(bounds, fps, t);      // 全区間モードではキャッシュ区間外が無言で飛ぶため動画要素経路にする
+  const useCachePlay = srcIsMjpeg() ? cachePlayPossible(fps) : (!fromRecovery && S.rangeMode !== 'all' && cachePlayStartReady(bounds, fps, t));      // JPEG方式は全区間でもキャッシュ経路（全フレーム登録済み）。MP4全区間モードではキャッシュ区間外が無言で飛ぶため動画要素経路にする
+  if (srcIsMjpeg() && !useCachePlay) { playStarting = false; syncPlayBtn(); showError('JPEGフレームを表示できませんでした。「録画後の表示」を「MP4変換後表示」にしてお試しください。', true); return; }
   if (!useCachePlay && !fcBuildForPlay) fcPauseForPlay();      // 動画要素で再生し構築もしない場合は構築用要素のデコーダを手放す。構築を続ける場合は高速復号だけが進み、シーク構築は再生中は自ら止まる（構築用要素は再生しない）
   if (!(paintSrc && paintSrc.idx === shownIdx)) paintSrc = null;      // 開始コマの確定画は捨てない（開始直後の背景再描画で要素の古い画へ戻さない）。キャッシュ再生では開始コマで置き換わる
   if (useCachePlay) return startCachePlay(gen0, t, bounds, fps);      // 開始位置付近がそろっていれば、スライダー表示と同じ画で再生する（動画要素の提示間隔に左右されない）
@@ -2588,15 +2887,16 @@ function stopPlay(force){
   if (!playing && !force) return;
   const wasCache = playFromCache; playFromCache = false;
   playing = false;
-  const pt = presentedOf(video), fps = Math.max(1, S.fps || 30);
+  const pt = srcIsMjpeg() ? null : presentedOf(video), fps = Math.max(1, S.fps || 30);
   if (paintSrc && paintSrc.seq === videoSeq && paintSrc.idx === shownIdx) { shownPt = paintSrc.pt; }      // 確定画で表示中なら、停止時に番号・画を再導出しない（画面の画と番号の対を保つ）      // キャッシュ再生の停止位置は表示中のキャッシュコマが正（動画要素は止まったままの位置にいる）。paintSrc は残し、停止直後の描画・コマ送りの基準にする
   else if (pt != null && Math.abs(pt - previewTarget) <= 1.6 / fps) { paintSrc = null; previewT = previewTarget = pt; shownIdx = clampIdx(fcIdxOf(pt)); shownPt = pt; }      // 提示済みの最新コマに番号・位置を揃える（次のコマ送りでそのコマを飛ばさない）
+  else if (srcIsMjpeg()) { const e = FC.map.get(shownIdx); shownPt = e ? e.pt : null; }      // JPEG方式は表示コマと画の対を保つ（paintSrcが無い場合も番号は動かさない）
   else { paintSrc = null; shownIdx = clampIdx(fcIdxOf(previewTarget)); shownPt = null; }      // 提示記録が離れている場合は確認済みにしない
   if (!initialAlignPending) shownSig = null;
   try { video.pause(); } catch (e) {}
-  if (!wasCache && shownIdx != null && !(paintSrc && paintSrc.idx === shownIdx)) snapshotShownFrame(lastAppliedShift);      // 停止した画を確定画として控え、以後の再描画・コマ送り基準を画面の画と一致させる
+  if (!wasCache && !srcIsMjpeg() && shownIdx != null && !(paintSrc && paintSrc.idx === shownIdx)) snapshotShownFrame(lastAppliedShift);      // 停止した画を確定画として控え、以後の再描画・コマ送り基準を画面の画と一致させる
   syncPlayBtn(); updateTimeUI();      // 停止位置へ合わせたスライダーを即座に反映する（停止直後にずれたまま残さない）
-  fcResumeAt = Date.now() + 400;      // 終了後は不足分のキャッシュ構築を早めに再開する（長く待つと、すぐ再生し直したときにキャッシュ未構築のまま動画要素経路に入ってカクカクする）
+  fcResumeAt = srcIsMjpeg() ? 0 : Date.now() + 400;      // 終了後は不足分のキャッシュ構築を早めに再開する（長く待つと、すぐ再生し直したときにキャッシュ未構築のまま動画要素経路に入ってカクカクする）
   setTimeout(() => { if (!playActive() && S.analyzed && !previewBusy && previewNext === null && !stepQueue.length && paintSrc && paintSrc.idx === shownIdx) { try { paint(); } catch (e) {} } }, 500);
 }
 function stopPlayAll(){ cancelPlayAsync(); stopPlay(true); syncPlayBtn(); }      // 外部要因（書き出し・画面復帰・読み込み）の停止は、復帰中・開始待ち中も含めて止める
@@ -2606,14 +2906,14 @@ function togglePlay(){ userOpSeq++; const wasActive = playActive() && !playEnded
 function refreshInfo(){
   $('#kView').textContent = (S.view === 'front' ? '正面' : '後方（横から）') + (S.view === S.viewAuto ? '（自動判定）' : '（手動指定）');
   $('#kRange').textContent = `${fmt(S.start)} 〜 ${fmt(S.end)}（${(S.end - S.start).toFixed(1)} 秒）`;
-  $('#kFps').textContent = S.fps + ' fps / ' + S.vw + '×' + S.vh + (S.repaired ? '（キーフレーム情報を修復して読み込み）' : S.badKeys ? '（キーフレーム情報なし：精密コマ送りモード）' : '');
+  $('#kFps').textContent = S.fps + ' fps / ' + S.vw + '×' + S.vh + (srcIsMjpeg() ? '（JPEGフレーム ' + S.src.frames.length + ' コマ' + (S.src.discard && S.src.discard.discardCount > 0 ? '。メモリ上限のため古い' + S.src.discard.discardCount.toLocaleString('ja-JP') + 'コマを破棄し、直近約' + Math.round(S.src.discard.keepSec) + '秒だけ保持' : '') + '）' : '') + (S.repaired ? '（キーフレーム情報を修復して読み込み）' : S.badKeys ? '（キーフレーム情報なし：精密コマ送りモード）' : '');
   $('#kO').textContent = S.view === 'front' ? '（正面では使用しません）' : (S.O ? (S.Onote || '手動指定') : '-');
   const tm = S.tm; const f1 = x => (x == null ? '-' : x.toFixed(1));
   $('#kTime').textContent = tm && tm.total != null ? `合計 ${f1(tm.total)} 秒（読み込み ${f1(tm.load)}／準備 ${f1(tm.prep)}／スイング探索 ${f1(tm.pass1)}（${tm.n1 || '-'}コマ）／詳細解析 ${f1(tm.pass2)}（${tm.n2 || '-'}コマ）／補助線 ${f1(tm.lines)}／表示範囲 ${f1(tm.crop)}／初期表示 ${f1(tm.disp)}）` + (tm.scan1 ? `　探索の内訳：${scanStatText(tm.scan1, tm.pass1, 1)}` : '') + (tm.scan2 ? `　詳細解析の内訳：${scanStatText(tm.scan2, tm.pass2, 1)}` : '') : '-';      // 動画上の処理時間ログ（js/09 showTimeLog）と同じ内訳。ログが消えた後もここで確認できる
   $('#tStart').value = S.start.toFixed(2); $('#tEnd').value = S.end.toFixed(2);
   const st = S.stab;
-  $('#chkStab').checked = !!(st && st.enabled);
-  $('#stabInfo').textContent = st ? `背景の揺れ：標準偏差 横${st.sd[0].toFixed(1)}px・縦${st.sd[1].toFixed(1)}px${st.auto ? '（揺れが大きいため自動でON）' : st.lowBg ? '（背景が少なく推定が不確かなためOFF。必要ならチェックで試せます）' : '（小さいためOFF）'}` : '';
+  $('#chkStab').checked = !!(st && st.judged && st.enabled); $('#chkStab').dataset.gsaPrev = $('#chkStab').checked ? '1' : '0';      // 未判定（動画取得前）はOFF表示
+  $('#stabInfo').textContent = (st && st.judged) ? `背景の揺れ：標準偏差 横${st.sd[0].toFixed(1)}px・縦${st.sd[1].toFixed(1)}px・背景ブロック${st.ref ? st.ref.blocks.length : 0}個${st.retried ? '・再測定済み' : ''}${st.autoReason === 'failed' ? '（判定に失敗したためONですが、補正は効いていません）' : st.enabled ? (st.autoReason === 'unproven' ? '（揺れが小さいと確認できないためON）' : st.auto ? '（揺れが大きいため自動でON）' : st.lowBg ? '（背景が少なく推定は不確かですがON）' : '（ON）') : st.auto ? '（揺れは大きいですが手動でOFF）' : '（揺れが小さいためOFF）'}` : '';
   updateRangeBar();
 }
 function updateRangeBar(){

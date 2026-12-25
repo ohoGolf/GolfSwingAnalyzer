@@ -59,6 +59,12 @@ async function runPose(){
   return r;
 }
 async function detectAt(t){
+  if (srcIsMjpeg()) {      // JPEG方式では動画要素をシークせず、JPEGフレームそのもので推定する
+    let drew = false;
+    const got = await decodeAt([t], src => { actx.drawImage(src, 0, 0, aw, ah); drew = true; });
+    if (!got || !drew) return null;
+    return runPose();
+  }
   await seek(t);
   await framePresented(wv, t);      // 提示前の古いフレームで推定しない（iPadで読み込みごとに結果が変わる原因になる）
   actx.drawImage(wv, 0, 0, aw, ah);

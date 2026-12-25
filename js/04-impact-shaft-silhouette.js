@@ -8,10 +8,14 @@
    アングル変更からの再検出でも効かせるため）。形式非対応で失敗した場合は
    js/08 が同じURLでは再試行しない印を付けるので、毎回ファイル全体を読み直すことはない */
 async function drawAnalysisFrame(t){
-  if (typeof decodeAt === 'function' && S.url && ('VideoDecoder' in window) && !(S.file && S.file.size > 600 * 1024 * 1024)) {
+  throwIfIntakeCancelled();
+  if (frameFastAvailable()) {
     let drew = false;
     try {
-      const got = await decodeAt([t], src => { actx.drawImage(src, 0, 0, aw, ah); drew = true; });
+      let decodeFailed = false;
+      const got = await decodeAt([t], src => { actx.drawImage(src, 0, 0, aw, ah); drew = true; decodeFailed = !!src._gsaDecodeFailed; });
+      throwIfIntakeCancelled();
+      if (srcIsMjpeg()) return got >= 1 && drew && !decodeFailed;      // JPEG方式は対象コマそのもの。暗い場面でもシークで取り直さず、復号失敗だけ未確認にする
       if (got >= 1 && drew) {
         // 復号画が真っ黒（取得失敗）ならシーク方式で取り直す。平均2未満は取得失敗の黒
         const d0 = actx.getImageData(0, 0, aw, ah).data;
@@ -19,9 +23,10 @@ async function drawAnalysisFrame(t){
         for (let i = 0; i < d0.length; i += 64) { sm += (d0[i] + d0[i+1] + d0[i+2]) / 3; nn++; }
         if (!nn || sm / nn >= 2) return true;
       }
-    } catch (e) { /* 復号で取れなければシーク方式へ */ }
+    } catch (e) { if (e && e.gsaIntakeCancel) throw e; /* 復号で取れなければシーク方式へ */ }
   }
-  await seek(t);
+  if (srcIsMjpeg()) return false;      // JPEG方式では動画要素へ落とさない
+  await seek(t); throwIfIntakeCancelled();
   let ok = await framePresented(wv, t);      // 提示前の古いフレームを掴むと、シャフト・差分チェックが別時刻の画で判定して読み込みごとに結果が変わる（iPad。書き出し先頭コマ問題と同種）
   if (!ok) { await seek(t); ok = await framePresented(wv, t, 1000); }      // 見切られたら一度だけ長めに取り直す
   actx.drawImage(wv, 0, 0, aw, ah);
@@ -75,7 +80,7 @@ async function detectOriginDiff(){
     cx = x0 + cx/cn; cy = y0 + cy/cn;
     S.Oauto = true; S.Onote = '自動検出（差分）';
     return [ cx/s - dirx*0.10*T, cy/s ];
-  } catch (e) {
+  } catch (e) { if (e && e.gsaIntakeCancel) throw e;
     S.Oauto = false; S.Onote = '推定（クリックで修正してください）';
     return fallback();
   }
@@ -557,20 +562,21 @@ async function diffShaftCheck(rep, Ocur, lmAt){
     return { g: o, w, h };
   };
   let ref = null, sw = 0, sh2 = 0;
-  if (S.diffAlign !== false && typeof buildRef === 'function' && typeof matchBlocks === 'function') {
+  if (S.diffAlign !== false && typeof buildRefGuarded === 'function' && typeof matchBlocks === 'function') {
     try {
       const smA = smallOf(gA); sw = smA.w; sh2 = smA.h;
-      let guard = null;
+      let bodySmall = null, ex = 0, ey = 0;
       const lmG = lm || S.setup;
       if (lmG) {
         const idx = [0, 2, 5, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32];
         const xs = idx.map(i => lmG[i][0]), ys = idx.map(i => lmG[i][1]), Tv = Ta / sc;
-        guard = { x0: Math.max(0, (Math.min(...xs) - 1.0 * Tv) * sw / S.vw), x1: Math.min(sw - 1, (Math.max(...xs) + 1.0 * Tv) * sw / S.vw),
-                  y0: Math.max(0, (Math.min(...ys) - 1.3 * Tv) * sh2 / S.vh), y1: Math.min(sh2 - 1, (Math.max(...ys) + 1.3 * Tv) * sh2 / S.vh) };
+        bodySmall = { x0: Math.min(...xs) * sw / S.vw, x1: Math.max(...xs) * sw / S.vw,
+                      y0: Math.min(...ys) * sh2 / S.vh, y1: Math.max(...ys) * sh2 / S.vh };
+        ex = 1.0 * Tv * sw / S.vw; ey = 1.3 * Tv * sh2 / S.vh;
       }
-      const r0 = buildRef(smA.g, sw, sh2, guard);
-      if (r0.blocks.length >= 12) ref = r0;      // 使えるブロックが少なければ位置合わせしない（手ブレ補正の st.ok と同じ基準）
-    } catch (e) { ref = null; }
+      const r0 = buildRefGuarded(smA.g, sw, sh2, bodySmall, ex, ey).ref;      // 除外範囲が画面全体を覆う場合は広げ分を縮めて背景ブロックを確保する（手ブレ補正と同じ）
+      if (r0.blocks.length >= 12) ref = r0;      // 使えるブロックが少なければ位置合わせしない
+    } catch (e) { if (e && e.gsaIntakeCancel) throw e; ref = null; }
   }
   const diff = new Float32Array(aw * ah).fill(Infinity);
   const shifts = [];
@@ -594,7 +600,7 @@ async function diffShaftCheck(rep, Ocur, lmAt){
             dxa = mdx * aw / sw; dya = mdy * ah / sh2; aligned = true;
           }
         }
-      } catch (e) { /* 位置合わせできなければそのまま差分を取る */ }
+      } catch (e) { if (e && e.gsaIntakeCancel) throw e; /* 位置合わせできなければそのまま差分を取る */ }
     }
     shifts.push(aligned ? Math.round(dxa / sc) + ',' + Math.round(dya / sc) : 'x');
     // B を A に位置合わせして |A-B| を取り、画素ごとの最小値で集約する（全ての B で変化した画素だけが残る）
@@ -833,7 +839,7 @@ async function detectOriginInner(){
         const gg = await grabGray(t); if (!gg) continue;      // 未確認候補は棄却し、他の候補で判定する
         const r = findShaft(gg, lmAt(t));
         if (r && ((r.mean >= 12 && r.len >= 0.8) || (r.mean >= 15 && r.len >= 0.55))) { ok.push(r); okT.push(t); }
-      } catch (e) { /* この候補は捨てて次へ */ }
+      } catch (e) { if (e && e.gsaIntakeCancel) throw e; /* この候補は捨てて次へ */ }
     }
     if (ok.length) {
       let use = ok;
@@ -866,7 +872,7 @@ async function detectOriginInner(){
         for (const ci of order) {
           const cand = use[ci], candT = okT[ok.indexOf(cand)];
           let O2 = null;
-          try { O2 = await refineOriginDiff(cand, candT); } catch (e) { O2 = null; }
+          try { O2 = await refineOriginDiff(cand, candT); } catch (e) { if (e && e.gsaIntakeCancel) throw e; O2 = null; }
           if (cand.refineDbg) rdDbg = cand.refineDbg + (ci === repIdx ? '' : ' retry=' + candT);
           // 代表候補で補正自体が発火しなかった場合でも、他の候補では発火することがある
           // （トリガ条件は候補ごとの帯・乖離で決まるため）。発火しない候補は
@@ -877,14 +883,14 @@ async function detectOriginInner(){
             break;
           }
         }
-      } catch (e) { /* 差分で直せなければシャフト検出の結果を使う */ }
+      } catch (e) { if (e && e.gsaIntakeCancel) throw e; /* 差分で直せなければシャフト検出の結果を使う */ }
       if (S.Odbg && rdDbg) S.Odbg.rd = rdDbg;
       if (S.Odbg && rep.aDbg) S.Odbg.ad = rep.aDbg;
       if (S.view !== 'front') {
         try {
           const up2 = await refitShaftAngle(O, up, S.OrepT != null ? S.OrepT : okT[ok.indexOf(rep)], rep.sc, Math.hypot(O[0] - rep.Gv[0], O[1] - rep.Gv[1]));
           if (up2) S.shaftUp = up2;
-        } catch (e) { /* 角度を直せなければ候補中央値の角度を使う */ }
+        } catch (e) { if (e && e.gsaIntakeCancel) throw e; /* 角度を直せなければ候補中央値の角度を使う */ }
         if (S.Odbg && S.refitDbg) S.Odbg.fd = S.refitDbg;
         // 時間差分チェック（back のみ、疑わしい場合だけ内部で判定）。角度再フィットの後に置き、
         // 採用された差分角度を再フィットが引き戻さないようにする。O が差分レイへ移った場合は
@@ -906,7 +912,7 @@ async function detectOriginInner(){
               if (dc.tf != null) { S.Odbg.tf = dc.tf; S.Odbg.hs = dc.tf; }
             }
           }
-        } catch (e) {
+        } catch (e) { if (e && e.gsaIntakeCancel) throw e;
           /* 差分で直せなければシャフト検出の結果を使う。例外も診断に残す（2026-12-12、
              2026-11-13-b-2026年11月後.mov と 2026-11-14-b-20261114_055619470.mov の
              実機確認で、不発と例外を切り分けられるようにするため） */
@@ -916,7 +922,7 @@ async function detectOriginInner(){
       return O;
     }
     S.Odbg = null;
-  } catch (e) { console.warn('shaft detect failed', e); }
+  } catch (e) { if (e && e.gsaIntakeCancel) throw e; console.warn('shaft detect failed', e); }
   S.OrepT = addrTime(0.15);                     // 差分方式の付け根はこの時刻のフレームの座標
   const Od = await detectOriginDiff();          // シャフトが見つからないときは従来の差分方式
   if (S.view !== 'front' && S.Oauto && Od && S.setup) {
@@ -929,7 +935,7 @@ async function detectOriginInner(){
       const dv = [W[0] - Od[0], W[1] - Od[1]], dn = Math.hypot(dv[0], dv[1]) || 1;
       const up2 = await refitShaftAngle(Od, [dv[0] / dn, dv[1] / dn], S.OrepT, aw / S.vw, dn);
       if (up2) S.shaftUp = up2;
-    } catch (e) { /* 角度を測れなければ従来どおり手元方向で描く */ }
+    } catch (e) { if (e && e.gsaIntakeCancel) throw e; /* 角度を測れなければ従来どおり手元方向で描く */ }
   }
   return Od;
 }
@@ -1200,17 +1206,23 @@ function silMeasures(sil, lm, gray){
    （2026-12-11 ユーザー報告「お尻のラインがお尻から離れる傾向」：腰中心ランドマークはアドレス中に
    回転で前方へ動きやすく、臀部後端そのものはあまり動かないため、腰中心差分で寄せた後段サンプルの
    中央値は系統的に外側へずれた。IMG_3744 は後端445で全時刻不変なのに腰中心が+16px動いて統合値430、
-   b-1W-補助線なしのテスト用は開始1036→統合1018、IMG_3868 は391→382。開始フレームの臀部に接する
+   b-1W-補助線なしのテスト用は開始1036→統合1018、参考動画B は391→382。開始フレームの臀部に接する
    ことが初期表示の基準なので、開始サンプルを採り、妥当範囲外のときだけ従来の中央値へ戻す） */
 function combineSilSamples(samples, hmStart, eyeYStart, T, shiftStart){
   if (!samples || !samples.length) return null;
   const sh = shiftStart || [0, 0];
   const med = arr => { const a = arr.filter(v => v != null).sort((x, y) => x - y); return a.length ? a[Math.floor(a.length / 2)] : null; };
   const startS = samples[0];
-  const convX = (sm, v) => v == null ? null : v + (hmStart[0] - sm.hm[0]) - sh[0];
-  const convY = (sm, v) => v == null ? null : v + (eyeYStart - sm.eyeY) - sh[1];
+  // 開始フレームの体の位置へ寄せた後、基準コマの座標へは射影変換の逆変換で直す。
+  // 平行移動だけ引くと回転・拡大成分が残り、画面中心から遠い頭頂など上部の線ほど
+  // 誤差が大きくなる（2026-12-25 12:09「補助線の下側は安定しているが上の方が
+  // ズレが大きい」）。x だけ・y だけの計測値は、もう一方の座標をその部位の高さ・
+  // 体中心で近似して点として変換する。回転・拡大が無い場合は従来と一致する
+  const toRef = p => (typeof unshiftPoint === 'function' && typeof shiftHasTransform === 'function' && shiftHasTransform(sh)) ? unshiftPoint(p, sh) : [p[0] - sh[0], p[1] - sh[1]];
+  const convX = (sm, v, yApprox) => v == null ? null : toRef([v + (hmStart[0] - sm.hm[0]), yApprox == null ? hmStart[1] : yApprox])[0];
+  const convY = (sm, v) => v == null ? null : toRef([hmStart[0], v + (eyeYStart - sm.eyeY)])[1];
   // 開始サンプルだけが他の2サンプル（互いに一致）から大きく外れている場合は、開始サンプルの
-  // 計測フレーム／ランドマークの取り違えを疑って開始サンプルを棄却する（IMG_3868.MOV 実機:
+  // 計測フレーム／ランドマークの取り違えを疑って開始サンプルを棄却する（参考動画B.MOV 実機:
   // 通常 sil=630/400・635/382 に対し、ある読み込みだけ sil=549/521 と頭・お尻とも大きくずれた。
   // back 40本で開始サンプルと他サンプル中央値の差はお尻最大0.08T・頭頂最大0.034T なので、
   // 0.12T 超かつ他サンプルのばらつき0.08T未満のときだけ棄却すれば正常例は変わらない）
@@ -1237,12 +1249,13 @@ function combineSilSamples(samples, hmStart, eyeYStart, T, shiftStart){
     headTop = med(crownOut ? topVals.slice(1) : topVals);
   }
   const pickX = key => {      // 正面の外縁も開始サンプル主値。ただし他のサンプルから極端に外れている場合は棄却する（マスクの漏れ・別時刻の画で線が跳ぶのを防ぐ）。外縁は構え中の体の揺れで開始サンプルと後段が0.17T程度ずれる正常例があるため（69本実測）、頭・お尻の0.12Tより緩い0.22T超だけを外れ値とする
-    const vals = samples.map(sm => convX(sm, sm[key]));
+    const yApprox = key.startsWith('head') ? eyeYStart : key.startsWith('ank') ? (startS.groundY != null ? startS.groundY : hmStart[1] + T) : hmStart[1];
+    const vals = samples.map(sm => convX(sm, sm[key], yApprox));
     const others = vals.slice(1).filter(v => v != null);
     const outlier = vals.length >= 3 && vals[0] != null && others.length >= 2 && T > 0 &&
       Math.abs(vals[0] - med(others)) > 0.22 * T && (Math.max(...others) - Math.min(...others)) < 0.08 * T;
     if (startS[key] == null || outlier) return med(outlier ? vals.slice(1) : vals);
-    return convX(startS, startS[key]);
+    return convX(startS, startS[key], yApprox);
   };
   const pairX = (lk, rk) => {      // 左右が逆転している対はマスクの取り違えとして使わない（補助線側のフォールバックへ落とす）
     const l = pickX(lk), r = pickX(rk);
@@ -1265,7 +1278,7 @@ async function computeSilMeasures(){
       if (bd > 0.35) return S.setup;
       // 単一サンプルのランドマークが構え姿勢（中央値）から大きく外れている場合は、そのサンプルの
       // 推定が暴れた／別時刻の結果が紛れ込んだものとして構え姿勢を使う。マスクとランドマークの
-      // 時刻が食い違うと頭・お尻の計測が大きくずれる（IMG_3868.MOV 実機 sil=549/521。
+      // 時刻が食い違うと頭・お尻の計測が大きくずれる（参考動画B.MOV 実機 sil=549/521。
       // 69本でシルエット計測時刻間の腰中心の移動は最大0.26T なので、0.45T 超だけを棄却する）
       if (S.setup && S.T > 0) {
         const hm = [(bestF.lm[23][0] + bestF.lm[24][0]) / 2, (bestF.lm[23][1] + bestF.lm[24][1]) / 2];
@@ -1291,7 +1304,7 @@ async function computeSilMeasures(){
         for (let i=0, j=0; i<dd.length; i+=4, j++) gray[j] = 0.299*dd[i] + 0.587*dd[i+1] + 0.114*dd[i+2];
         const m = silMeasures(sil, lmAt(t), gray);
         if (m) samples.push(Object.assign({ t }, m));
-      } catch (e) { /* この時刻で測れなければ他の時刻のサンプルを使う */ }
+      } catch (e) { if (e && e.gsaIntakeCancel) throw e; /* この時刻で測れなければ他の時刻のサンプルを使う */ }
     }
     pose.setOptions({ enableSegmentation:false });
     S.silSamples = samples.length ? samples : null;
@@ -1300,5 +1313,5 @@ async function computeSilMeasures(){
     // 統合の基準位置は開始サンプル自身の値（lmAt で構え姿勢との整合を検証済み）を使う。
     // 別途単一サンプルを引き直すと、暴れたサンプルで統合全体がずれる
     return combineSilSamples(samples, samples[0].hm, samples[0].eyeY, S.T, [0, 0]);
-  } catch (e) { console.warn('silhouette failed', e); S.silSamples = null; S.silGroundY = null; return null; }
+  } catch (e) { try { if (pose) pose.setOptions({ enableSegmentation:false }); } catch (_) {} if (e && e.gsaIntakeCancel) throw e; console.warn('silhouette failed', e); S.silSamples = null; S.silGroundY = null; return null; }      // 中断時もセグメンテーションを戻す（次の解析に持ち越さない）
 }

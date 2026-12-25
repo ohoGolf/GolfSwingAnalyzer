@@ -173,8 +173,8 @@ h2{font-size:12px;margin:14px 0 2px;color:var(--sub);font-weight:700;letter-spac
 #relayModal select,#relayModal input{touch-action:auto}
 #relayStage{position:relative;flex:1;width:100%;min-height:0;display:flex;align-items:center;justify-content:center}
 #relayCamFps{position:absolute;top:8px;right:12px;color:#fff;font-weight:700;font-size:14px;text-shadow:0 1px 3px #000;pointer-events:none}
-#relayRecTime{position:absolute;top:8px;left:12px;color:#ff5252;font-weight:700;font-size:14px;text-shadow:0 1px 3px #000;pointer-events:none}
-#relayModal .recBtns{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+#relayRecTime{position:absolute;top:8px;left:12px;color:#ff5252;font-weight:700;font-size:14px;text-shadow:0 1px 3px #000;pointer-events:none;white-space:pre-line}
+#relayModal .recBtns{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;min-height:60px}
 #relayModal .note{color:#cfe3d6;max-width:640px;text-align:center;max-height:72px;overflow-y:auto}
 #relayModal.recording{padding:6px;gap:6px}
 #relayModal.recording .recHideWhileRec{display:none!important}
@@ -182,7 +182,10 @@ h2{font-size:12px;margin:14px 0 2px;color:var(--sub);font-weight:700;letter-spac
 #btnRelayStart{background:#e57373;border-color:#e57373;color:#fff;font-weight:700;font-size:20px;min-width:200px;min-height:60px;padding:14px 36px;border-radius:14px}
 #btnRelayStart:hover{background:#d32f2f;border-color:#d32f2f}
 #btnRelayStop{background:#b71c1c;border:3px solid #7f0000;color:#fff;font-weight:700;font-size:20px;min-width:200px;min-height:60px;padding:14px 36px;border-radius:14px}
+/* 録画表示に入った瞬間から「停止＆解析」ボタンの分だけ下を開けておく（2026-12-24 ユーザー依頼）。開始確認前はボタン自体は見せないが場所だけ確保し、表示されたときに赤枠（プレビュー）の大きさが変わらないようにする */
+#relayModal.recording #btnRelayStop.hidden{display:block!important;visibility:hidden}
 #relayModal button.recBusyBlink{animation:recBusyBlink .7s ease-in-out infinite;font-weight:700}
+#relayRecMem{position:absolute;bottom:8px;right:12px;text-align:right;white-space:pre-line;color:#fff;font-weight:700;font-size:14px;text-shadow:0 1px 3px #000;pointer-events:none;font-variant-numeric:tabular-nums}
 #relayRotInfo{position:absolute;bottom:8px;left:12px;color:#fff;font-weight:700;font-size:14px;text-shadow:0 1px 3px #000;pointer-events:none;display:none}
 #relayModal.recording #relayRotInfo{display:block}
 #resultModal{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:30;display:flex;align-items:center;justify-content:center;touch-action:none}
@@ -217,14 +220,20 @@ h2{font-size:12px;margin:14px 0 2px;color:var(--sub);font-weight:700;letter-spac
 #recStage{position:relative;flex:1;width:100%;min-height:0;display:flex;align-items:center;justify-content:center}
 #recCanvas{background:#000;border-radius:8px;max-width:100%;max-height:100%}
 #camFps{position:absolute;top:8px;right:12px;color:#fff;font-weight:700;font-size:14px;text-shadow:0 1px 3px #000;pointer-events:none}
-#recTime{position:absolute;top:8px;left:12px;color:#ff5252;font-weight:700;font-size:14px;text-shadow:0 1px 3px #000;pointer-events:none}
-#recModal .recBtns{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+#recTime{position:absolute;top:8px;left:12px;color:#ff5252;font-weight:700;font-size:14px;text-shadow:0 1px 3px #000;pointer-events:none;white-space:pre-line}
+#recMem{position:absolute;bottom:8px;right:12px;text-align:right;white-space:pre-line;color:#fff;font-weight:700;font-size:14px;text-shadow:0 1px 3px #000;pointer-events:none;font-variant-numeric:tabular-nums}
+#recModal .recBtns{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;min-height:60px}
 #recModal .note{color:#cfe3d6;max-width:640px;text-align:center;max-height:72px;overflow-y:auto}
 /* 録画開始・停止ボタンは赤系で大きくし、押し間違い・押しにくさを防ぐ（2026-12-14 ユーザー依頼）。
    録画開始前は薄めの赤、録画中（停止ボタン）は濃い赤にして、状態の違いが色でも分かるようにする */
 #btnRecStart{background:#e57373;border-color:#e57373;color:#fff;font-weight:700;font-size:20px;min-width:200px;min-height:60px;padding:14px 36px;border-radius:14px}
 #btnRecStart:hover{background:#d32f2f;border-color:#d32f2f}
+/* スマホ等で出る「カメラアプリで撮影」も録画開始と同じ色にする（2026-12-25 ユーザー依頼）。大きさは従来どおり */
+#btnRecCamApp{background:#e57373;border-color:#e57373;color:#fff}
+#btnRecCamApp:hover{background:#d32f2f;border-color:#d32f2f}
 #btnRecStop{background:#b71c1c;border:3px solid #7f0000;color:#fff;font-weight:700;font-size:20px;min-width:200px;min-height:60px;padding:14px 36px;border-radius:14px}
+/* 中継と同じく、録画表示に入った瞬間から「停止＆解析」ボタンの場所を確保し、表示前後で赤枠（キャンバス）の大きさが変わらないようにする（2026-12-24 ユーザー依頼） */
+#recModal.recording #btnRecStop.hidden{display:block!important;visibility:hidden}
 /* 「最高fpsを探索」「向き判定をやり直す」の実行中は、ログではなくボタンの点滅で示す（2026-12-17 ユーザー依頼）。実行中は disabled で二重実行を防ぐため、disabled の薄表示より点滅を優先する */
 @keyframes recBusyBlink{0%,100%{opacity:1;background:#ffb300;border-color:#ffb300;color:#000}50%{opacity:.3;background:#ffb300;border-color:#ffb300;color:#000}}
 #recModal button.recBusyBlink{animation:recBusyBlink .7s ease-in-out infinite;font-weight:700}
@@ -332,9 +341,15 @@ body{padding-top:calc(var(--toppad, 0px) + env(safe-area-inset-top, 0px))}
   <div class="row"><label>読み込み</label><button id="btnModeLoadN" class="sm modebtn" type="button">通常</button><button id="btnModeLoadK" class="sm modebtn" type="button">継続</button></div>
   <div class="row"><label>録画</label><button id="btnModeRecN" class="sm modebtn" type="button">通常</button><button id="btnModeRecK" class="sm modebtn" type="button">継続</button></div>
   <div class="row hidden" id="rowRecMethod"><label>録画方法</label><button id="btnRecMethodDirect" class="sm modebtn on" type="button">USBカメラ直接</button><button id="btnRecMethodRelay" class="sm modebtn" type="button">中継プログラム</button></div>
+  <div id="relayOutputBox" class="hidden">
+  <div class="row"><label>録画後の表示</label><button id="btnRelayOutMp4" class="modebtn" type="button">MP4変換後表示</button><button id="btnRelayOutMjpeg" class="modebtn on" type="button">MJPEGで処理</button></div>
+  <div id="relayOutputNote" class="note">「MJPEGで処理」（既定）は、MP4へ変換せずJPEGフレームのまま解析・再生・書き出しを行います。長時間の録画ではメモリの使用量が増えるため、その場合は「MP4変換後表示」が安全です。</div>
+  </div>
   <div class="row"><label></label><button id="btnRecSettings" class="primary" type="button">録画設定</button></div>
-  <div class="row"><label>終了</label><button id="btnExitAll" class="btnExitAll" type="button">アプリ終了（GolfSwingAnalyzer＋中継プログラム）</button></div>
-  <div class="note">「アプリ終了」を押すと、GolfSwingAnalyzer と中継プログラムの両方が終了します。録画中・変換中の場合は、安全に止めてから（中継録画は変換して保存してから）終了します。</div>
+  <div id="analysisCancelBox" class="hidden">
+    <div class="note" id="analysisCancelNote"></div>
+    <div class="row"><label></label><button id="btnCancelledRecLoad" class="sm hidden" type="button">中断した録画を読み込む</button><a id="cancelledRecSave" class="hidden" href="#" download>中断した録画を保存</a></div>
+  </div>
   <div class="note"><span id="importNote">「動画取り込み」ボタンを押すと取り込み方法（ファイルから読み込み／録画）の選択が開き、選ぶとそのまま取り込みが始まります。ここでも切り替えられます。選択はこの端末に保存され、次回起動時も保持されます（切り替えると上書きされます）。録画を一回行うと、次に立ち上げるまでは「動画取り込み」で録画開始を促さずそのまま録画します。カメラ・解像度・フレームレート・回転などを変える場合は「録画設定」を押してください。録画を行った後にもう一度設定を変えたい場合も、設定のこのボタンから開きます（自動では録画を開始しません）。</span>「継続」は、いまの補助線をそのまま使って読み込み・録画します（補助線の処理をしないぶん速くなります）。通常／継続の選択は、それぞれ読み込み・録画に適用されます。「録画方法」は、USBカメラをこのアプリが直接読み込むか、PCの中継プログラム経由で録画するかの選択です（下の「PC中継録画」欄）。選択はこの端末に保存され、「動画取り込み」から録画を選んだときもこの選択に従います。USBカメラ直接の動作は従来どおりです。</div>
 
   <h2>補助線描画切替</h2>
@@ -352,6 +367,7 @@ body{padding-top:calc(var(--toppad, 0px) + env(safe-area-inset-top, 0px))}
 
   <h2>スタビライズ</h2>
   <div class="row"><label style="color:var(--ink);min-width:0"><input id="chkStab" type="checkbox"> 背景の揺れを補正する</label></div>
+  <div class="note">揺れを自動判定して必要ならスタビライズ処理します。強制的にスタビライズ処理が必要ならONにして下さい。</div>
   <div class="note" id="stabInfo"></div>
 
   <h2>表示・出力</h2>
@@ -370,12 +386,15 @@ body{padding-top:calc(var(--toppad, 0px) + env(safe-area-inset-top, 0px))}
   <div class="note">PCに接続した外部USBカメラを、同じPCで動く中継プログラム経由で録画します。録画設定は「USBカメラ直接」と同じ画面で、カメラ・解像度・フレームレートとプレビューを確認してから開始できます。</div>
   <div class="row"><label for="relayAddr">アドレス</label><input id="relayAddr" type="text" value="http://127.0.0.1:8765" autocomplete="off" spellcheck="false"></div>
   <div id="relaySettingsStatus" class="note"></div>
-  <div class="row"><label></label><button id="btnRelayCheck" class="sm" type="button">接続確認（状態更新）</button><button id="btnRelayLoad" class="sm" type="button">最新の録画を読み込む</button></div>
+  <div class="row"><label></label><button id="btnRelayCheck" class="sm" type="button">カメラ再検索（接続確認）</button><button id="btnRelayLoad" class="sm" type="button">最新の録画を読み込む</button></div>
   </div>
 
   <h2>作業の一時保存</h2>
   <div class="note">動画と作業内容（補助線・範囲・表示位置）を、このブラウザのこのタブにだけ一時保存しています。iPad でブラウザがページを読み込み直したときに、自動で元の状態に戻ります（保存は3日で自動的に消えます）。</div>
   <div><button id="btnClearSaved" class="sm" type="button">保存した作業を消す</button></div>
+
+  <div class="row"><label>終了</label><button id="btnExitAll" class="btnExitAll" type="button">アプリ終了（GolfSwingAnalyzer＋中継プログラム）</button></div>
+  <div class="note">「アプリ終了」を押すと、GolfSwingAnalyzer と中継プログラムの両方が終了します。録画中・変換中の場合は、安全に止めてから（中継録画は変換して保存してから）終了します。</div>
 
   <h2>検出結果</h2>
   <dl class="kv">
@@ -387,7 +406,7 @@ body{padding-top:calc(var(--toppad, 0px) + env(safe-area-inset-top, 0px))}
   </dl>
 
   <h2>キー操作</h2>
-  <div class="note">B：再生／停止　V：コマ戻り　N：コマ送り　C：10コマ戻り　M：10コマ送り　Delete：選択した線を削除　←↑↓→：選択した線を少しずつ移動（円を選ぶと端点だけ／Shiftで10倍）　Esc：選択解除・閉じる</div>
+  <div class="note">R：動画取り込み（録画設定画面では録画開始）　W：書き出し　S：設定　Esc：選択解除・閉じる（録画設定画面・それ以外はアプリ終了）　B：再生／停止　V：コマ戻り　N：コマ送り　C：10コマ戻り　M：10コマ送り　Delete：選択した線を削除　←↑↓→：選択した線を少しずつ移動（円を選ぶと端点だけ／Shiftで10倍）　録画中はどのキーを押しても停止＆解析　録画を止めた後の解析中・動画の読み込み解析中に「設定」またはSキーを押すと、解析を中断して設定に入ります（録画自体は失われません）</div>
   <div class="note">音声は出力に含まれません。解析はすべてこのブラウザ内で行います。</div>
 
   <h2>動画上の文字表示</h2>
@@ -398,7 +417,7 @@ body{padding-top:calc(var(--toppad, 0px) + env(safe-area-inset-top, 0px))}
 
 <div id="recModal" class="hidden">
   <video id="recSrc" autoplay muted playsinline style="position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:-1"></video>
-  <div id="recStage"><canvas id="recCanvas" width="640" height="360"></canvas><div id="camFps"></div><div id="recTime" class="hidden"></div><div id="recRotInfo"></div></div>
+  <div id="recStage"><canvas id="recCanvas" width="640" height="360"></canvas><div id="camFps"></div><div id="recTime" class="hidden"></div><div id="recRotInfo"></div><div id="recMem"></div></div>
   <div class="recBtns">
     <label class="recHideWhileRec" style="color:#fff">カメラ <select id="recCamSel"><option value="auto">自動（外部USB優先）</option><option value="internal">内蔵カメラ</option></select></label>
     <label class="recHideWhileRec" style="color:#fff">解像度 <select id="recResSel"><option value="auto">自動</option><option value="3840x2160">3840×2160</option><option value="2560x1440">2560×1440</option><option value="1920x1080" selected>1920×1080</option><option value="1280x720">1280×720</option><option value="640x480">640×480</option><option value="640x360">640×360</option></select></label>
@@ -416,11 +435,12 @@ body{padding-top:calc(var(--toppad, 0px) + env(safe-area-inset-top, 0px))}
   </div>
   <div id="recCamInfo" class="note recHideWhileRec"></div>
   <div id="recNote" class="note recHideWhileRec"></div>
+  <div class="note recHideWhileRec">Rキーでも録画を開始できます。Escキーではアプリを終了します。</div>
   <div class="note recHideWhileRec">録画画面を閉じてもカメラは保持し、次回は使用許可を求めずに再開します（閉じている間は映像を止めます）。完全に終了する場合は「カメラ終了」を押してください。カメラの切り替え・再検出では、使用許可を求められる場合があります。</div>
 </div>
 
 <div id="relayModal" class="hidden">
-  <div id="relayStage"><img id="relayPreview" crossorigin="anonymous" alt="カメラのプレビュー"><div id="relayCamFps"></div><div id="relayRecTime" class="hidden"></div><div id="relayRotInfo"></div></div>
+  <div id="relayStage"><img id="relayPreview" crossorigin="anonymous" alt="カメラのプレビュー"><div id="relayCamFps"></div><div id="relayRecTime" class="hidden"></div><div id="relayRotInfo"></div><div id="relayRecMem"></div></div>
   <div class="recBtns">
     <label class="recHideWhileRec" style="color:#fff">カメラ <select id="relayCamSel"><option value="">自動（外部USB優先）</option><option value="__internal__">内蔵カメラ</option></select></label>
     <label class="recHideWhileRec" style="color:#fff">解像度 <select id="relayResSel"><option value="auto">自動</option><option value="3840x2160">3840×2160</option><option value="2560x1440">2560×1440</option><option value="1920x1080" selected>1920×1080</option><option value="1280x720">1280×720</option><option value="640x480">640×480</option><option value="640x360">640×360</option></select></label>
@@ -437,6 +457,7 @@ body{padding-top:calc(var(--toppad, 0px) + env(safe-area-inset-top, 0px))}
   </div>
   <div id="relayCamInfo" class="note recHideWhileRec"></div>
   <div id="relayNote" class="note recHideWhileRec" aria-live="polite"></div>
+  <div class="note recHideWhileRec">Rキーでも録画を開始できます。Escキーではアプリを終了します。</div>
   <div class="note recHideWhileRec">録画画面を閉じてもカメラは保持し、次回は使用許可を求めずに再開します（閉じている間は映像を止めます）。完全に終了する場合は「カメラ終了」を押してください。カメラの切り替え・再検出では、使用許可を求められる場合があります。</div>
 </div>
 

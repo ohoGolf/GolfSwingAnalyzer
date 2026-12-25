@@ -260,7 +260,7 @@ function detectCore(F0, afterCut){
     const vs = []; for (let k=j; k<n && F[k].t <= t + hold; k++) vs.push(v[k]);
     if (vs.length && median(vs) <= q*1.6 && vs.filter(x => x <= q*1.6).length >= 0.7 * vs.length) { te = t; break; }
   }
-  te = Math.max(te, ti + 0.5*sf);      // 下限はフォロースルー途中の一瞬の静止を拾わないためのもの。0.9*sf だと、ゆっくりしたスイング（sf が大きい）で「手が止まった時刻＝フィニッシュ」より大きく後ろへずれてしまう（IMG_3868: 静止検出 24.9s に対し下限 26.3s）
+  te = Math.max(te, ti + 0.5*sf);      // 下限はフォロースルー途中の一瞬の静止を拾わないためのもの。0.9*sf だと、ゆっくりしたスイング（sf が大きい）で「手が止まった時刻＝フィニッシュ」より大きく後ろへずれてしまう（参考動画B: 静止検出 24.9s に対し下限 26.3s）
   te = Math.min(te, ti + Math.max(1.2, 1.1*sf));      // 上限：フィニッシュで止まらずクラブを下ろし続ける・歩き出す動画では、最初に静止する所はフィニッシュではなく下ろし終わった所になる。69本で静止が見つかったものの te-ti は IMG_2316.mov（2.95sf）を除き1.05sf以下だったため、それより少し長めで切る
   return { F0, F, Tm, v, q, vmax, t0, ttop:F[itop].t, ti, sf, te, how:r.how, nBursts:bursts.length, tAddr:r.tAddr || 0 };
 }
@@ -324,17 +324,19 @@ function setPass1Evidence(r){      // パス1の証拠を残す。正面/後方�
   S.nose1Addr = addr.length ? addr.reduce((a, f) => a + ((f.lm[0][0] >= Math.min(f.lm[11][0], f.lm[12][0]) && f.lm[0][0] <= Math.max(f.lm[11][0], f.lm[12][0])) ? 1 : 0), 0) / addr.length : null;
   S.addr1N = addr.length;
 }
+function swingNotFoundError(msg){ const e = new Error(msg); e.gsaSwingNotFound = true; return e; }      // MJPEG末尾先行取得で、窓を前に広げて再試行できる失敗の印（js/13）
 function coarse(samples1){
   const r = detectSwing(samples1);
-  if (!r) throw new Error('人物（ゴルファー）を検出できませんでした。全身が写っている動画でお試しください。');
+  if (!r) throw swingNotFoundError('人物（ゴルファー）を検出できませんでした。全身が写っている動画でお試しください。');
   setPass1Evidence(r);
   return { t0:r.t0, ti:r.ti, sf:r.sf, tStart:r.tStart || 0 };
 }
 function fine(samples2, dt2){
   const F2raw = samples2.map(feat).filter(Boolean);
-  if (F2raw.length < 12) throw new Error('スイング区間の姿勢を十分に検出できませんでした。');
+  if (F2raw.length < 12) throw swingNotFoundError('スイング区間の姿勢を十分に検出できませんでした。');
   S.F2 = F2raw;      // シャフト検出で「そのフレーム時刻の姿勢」を使うため保持する
   const r = detectSwing(samples2);
+  if (!r) throw swingNotFoundError('スイング区間の姿勢を十分に検出できませんでした。');
   const t0 = r.t0, sf = r.sf;
   S.t0 = t0; S.tp = r.ti; S.ttop = r.ttop; S.tStart = r.tStart || 0; S.detectHow = r.how;
   S.start = Math.max(S.tStart, 0, t0 - 1.2*sf);          // 映像が切り替わっている動画では、最後のシーンの先頭より前は使わない
@@ -455,6 +457,8 @@ function fine(samples2, dt2){
   /* 正面の線は全てセットアップ姿勢から作るため、構えの最中に体が動く（ワッグル・体重移動）と、表示開始フレームの体と線全体が一方向にずれる。
      開始フレームでも構え姿勢なら、セットアップ姿勢の位置を開始フレームの体の位置に合わせてから線を作る */
   S.anchorD = null; S.anchorRaw = null; S.headAnchorDx = 0;
+  S.anchorFrom = null; S.anchorTo = null; S.anchorToT = null; S.earFrom = null; S.earTo = null;
+  S.setupPoseT = S.setupT;      // セットアップ姿勢のランドマーク自体の時刻（カメラずれ変換に使う。構え画像の時刻 S.setupT とは分ける）
   if (S.view === 'front') {
     // セットアップ姿勢を取り直す：構え区間のうち「手が構え位置にある」サンプルだけを使い、テイクバック開始に最も近い最大10点の中央値にする
     // （通常の窓はテイクバック初期の姿勢が混ざり、体の位置がずれることがある。正面の線は全てこの姿勢から作るので、影響が大きい）
@@ -462,7 +466,10 @@ function fine(samples2, dt2){
       const hA = [median(addrF.map(f => f.H[0])), median(addrF.map(f => f.H[1]))];
       const still = addrF.filter(f => Math.hypot(f.H[0] - hA[0], f.H[1] - hA[1]) <= 0.18 * S.T);
       const use = still.slice(-10);
-      if (use.length >= 3) S.setup = S.setup.map((_, i) => [median(use.map(f => f.lm[i][0])), median(use.map(f => f.lm[i][1])), median(use.map(f => f.lm[i][2]))]);
+      if (use.length >= 3) {
+        S.setup = S.setup.map((_, i) => [median(use.map(f => f.lm[i][0])), median(use.map(f => f.lm[i][1])), median(use.map(f => f.lm[i][2]))]);
+        S.setupPoseT = median(use.map(f => f.t));      // 取り直した姿勢の時刻でカメラずれを測る（窓中央の時刻とずれると変換がずれる）
+      }
     }
     // 表示開始フレームでも構え姿勢なら、線の基準位置をそのフレームの体の位置（肩と腰の平均）に合わせる。開始がパス2の窓より少し前でも、最も近いサンプルで判定する
     const stF = [...F2raw].sort((a, b) => Math.abs(a.t - S.start) - Math.abs(b.t - S.start)).slice(0, 10).filter(f => Math.abs(f.t - S.start) <= 1.0);
@@ -481,14 +488,28 @@ function fine(samples2, dt2){
       const hS = [median(stF.map(f => f.H[0])), median(stF.map(f => f.H[1]))];
       const hSetup = [(lm2[15][0] + lm2[16][0]) / 2, (lm2[15][1] + lm2[16][1]) / 2];
       // ここで測った差は「生の座標」の差で、カメラ自体の移動も含んでいる。手ブレ補正が効く動画では表示時にカメラ移動が取り除かれるため、
-      // 実際に姿勢へ適用するのは09（補正の準備が終わった後）：開始フレームの補正量を差し引いた「体の移動分だけ」を S.anchorRaw として渡す
-      if (Math.hypot(hS[0] - hSetup[0], hS[1] - hSetup[1]) < 0.5 * S.T && Math.hypot(d[0], d[1]) > 0.02 * S.T && Math.hypot(d[0], d[1]) < 0.6 * S.T) S.anchorRaw = d;
-      else S.anchorRaw = null;
+      // 実際に姿勢へ適用するのは09（補正の準備が終わった後）。平行移動の差だけでは回転・
+      // 拡大縮小成分を表せないため、体中心の生座標（from＝セットアップ姿勢、to＝表示開始）
+      // 自体も渡し、09で基準座標系の移動分として計算し直す。生の差が小さい・大きい場合も
+      // カメラ移動と体の移動が打ち消し合っている・重なっている可能性があるので、
+      // from/to は手の位置が構えと合っている限り常に渡し、適用可否は09で基準座標系の
+      // 移動分の大きさで判定する
+      if (Math.hypot(hS[0] - hSetup[0], hS[1] - hSetup[1]) < 0.5 * S.T) {
+        const shoulderOnly = Math.hypot(dSM[0] - dHM[0], dSM[1] - dHM[1]) > 0.15 * S.T;
+        S.anchorFrom = shoulderOnly ? smSetup : [(smSetup[0] + hmSetup[0]) / 2, (smSetup[1] + hmSetup[1]) / 2];
+        S.anchorTo = shoulderOnly ? smS : [(smS[0] + hmS[0]) / 2, (smS[1] + hmS[1]) / 2];
+        S.anchorToT = median(stF.map(f => f.t));
+        if (Math.hypot(d[0], d[1]) > 0.02 * S.T && Math.hypot(d[0], d[1]) < 0.6 * S.T) S.anchorRaw = d;
+      }
       // 頭だけの位置合わせ：体中心が合っていても、構え中に頭の向きが変わると耳中心だけがずれる
       // （2026-11-13-f-IMG_0024：耳中心が開始509→セットアップ489と20px動き、頭の線2本が全体にずれた）。
-      // アンカーで動く分を差し引いた残りを、頭部線の中心への補正量として渡す
+      // アンカーで動く分を差し引いた残りを、頭部線の中心への補正量として渡す。
+      // 耳中心の生座標も渡し、補正が効く動画では09で基準座標系の残りとして計算し直す
+      // （頭は画面中心から遠く、回転・拡大成分を無視すると誤差が最も大きく出る位置）
       const earS = median(stF.map(f => (f.lm[7][0] + f.lm[8][0]) / 2));
       const earSetup = (lm2[7][0] + lm2[8][0]) / 2;
+      S.earFrom = [earSetup, (lm2[7][1] + lm2[8][1]) / 2];
+      S.earTo = [earS, median(stF.map(f => (f.lm[7][1] + f.lm[8][1]) / 2))];
       const resid = (earS - earSetup) - (S.anchorRaw ? S.anchorRaw[0] : 0);
       if (Math.abs(resid) > 0.04 * S.T) S.headAnchorDx = Math.max(-0.15 * S.T, Math.min(0.15 * S.T, resid));
     }
@@ -515,6 +536,7 @@ async function scanTimesSeek(times, onStep, presFloor, stat, base){      // 従�
   let pend = seek(times[0]);
   let presTimeouts = 0;
   for (let i=0;i<times.length;i++){
+    throwIfIntakeCancelled();      // 「設定」で解析を中断したら、次のコマへ進まず止まる
     let tMark = performance.now();
     await pend;
     if (stat) stat.seek += (performance.now() - tMark) / 1000;      // 次コマのシークは姿勢推定中に先行開始するため、ここで測れるのは重なりを除いた待ち時間（壁時計への寄与そのもの）
@@ -533,6 +555,7 @@ async function scanTimesSeek(times, onStep, presFloor, stat, base){      // 従�
     tMark = performance.now();
     const lm0 = await runPose();
     if (stat) stat.pose += (performance.now() - tMark) / 1000;
+    throwIfIntakeCancelled();      // 姿勢推定の間に中断された場合も、結果を積まずに止まる
     const lm = (!presOk && presTimeouts < 3) ? null : lm0;      // 提示が確認できない孤立サンプルは、別時刻の姿勢をその時刻として使わず欠測にする。連続して確認できない環境では速度優先の従来動作を保つ
     out.push({ t: times[i], lm });
     if (onStep) { tMark = performance.now(); onStep((base || 0) + i, times[i]); if (stat) stat.other += (performance.now() - tMark) / 1000; }
@@ -549,8 +572,8 @@ async function scanTimesSeek(times, onStep, presFloor, stat, base){      // 従�
 async function scanTimes(times, onStep, presFloor, stat){
   if (stat) stat.n += times.length;
   const span = times.length ? times[times.length - 1] - times[0] : 0;
-  const canFast = times.length >= 24 && span <= 90 && S.url && typeof decodeAt === 'function' &&
-    ('VideoDecoder' in window) && !(S.file && S.file.size > 600 * 1024 * 1024);
+  const canFast = srcIsMjpeg() ? times.length > 0
+    : (times.length >= 24 && span <= 90 && frameFastAvailable());      // JPEG方式はサンプル数・区間によらずJPEGフレームで取る（シークへ落とさない）
   // 区間が長い・間隔が粗いスキャンでは、使わないコマまで全部復号することになるため従来方式にする。
   // ファイル全体をメモリへ読む方式のため、巨大ファイルでも従来方式にする（demux 側でも同じ上限）
   if (!canFast) return scanTimesSeek(times, onStep, presFloor, stat, 0);
@@ -558,6 +581,7 @@ async function scanTimes(times, onStep, presFloor, stat){
   let poseMs = 0, drawMs = 0, stepMs = 0;
   const tStart = performance.now();
   const got = await decodeAt(times, async (src, k) => {
+    throwIfIntakeCancelled();
     let tMark = performance.now();
     actx.drawImage(src, 0, 0, aw, ah);
     drawMs += performance.now() - tMark;
@@ -568,17 +592,22 @@ async function scanTimes(times, onStep, presFloor, stat){
     if (onStep) { tMark = performance.now(); onStep(k, times[k]); stepMs += performance.now() - tMark; }
   }, () => {      // 復号が極端に遅い環境では、残りをシーク方式に任せる（シークが1コマ1秒以上かかる実機報告もあるため、判定は緩めにする）
     const el = performance.now() - tStart;
-    return el > 3000 && out.length >= 10 && el / out.length > 250;
+    return intakeCancelPending() || (!srcIsMjpeg() && el > 3000 && out.length >= 10 && el / out.length > 250);      // 解析中断でも復号を打ち切る。JPEG方式は遅くてもシークへ落とさない
   });
+  throwIfIntakeCancelled();      // 中断で復号を打ち切った場合は、シーク方式へ落とさず解析自体を止める
   if (stat) {
     stat.pose += poseMs / 1000; stat.draw += drawMs / 1000; stat.other += stepMs / 1000;
     stat.seek += Math.max(0, performance.now() - tStart - poseMs - drawMs - stepMs) / 1000;      // 復号・ファイル読み出し・最初のコマの一致確認の待ちは「シーク・復号待ち」に寄せる
   }
   if (got >= times.length) {
     const hit = out.filter(s => s.lm).length;
-    if (hit >= Math.max(3, times.length * 0.2)) return out;
+    if (hit >= Math.max(3, times.length * 0.2) || srcIsMjpeg()) return out;      // JPEG方式は画の取り違えが無いので、検出率が低くてもシークで取り直さない
     const redo = await scanTimesSeek(times, onStep, presFloor, stat, 0);      // 人物がほとんど検出できない：画の取り違えを疑い、従来方式で取り直す
     return redo.filter(s => s.lm).length > hit ? redo : out;
+  }
+  if (srcIsMjpeg()) {      // JPEG方式で不足した分は欠測として埋める（動画要素の古い画を混入させない）
+    while (out.length < times.length) out.push({ t: times[out.length], lm: null });
+    return out;
   }
   if (got > 0) {      // 途中まで復号できた：残りだけ従来方式で取得し、姿勢推定の順序は保つ
     const rest = await scanTimesSeek(times.slice(got), onStep, presFloor, stat, got);
@@ -593,6 +622,7 @@ function setAnalysisSize(maxSide){               // 姿勢推定用の画像サ�
   if (an.width !== aw || an.height !== ah) { an.width = aw; an.height = ah; }
 }
 async function analyze(){
+  throwIfIntakeCancelled();
   S.frames = null;
   setAnalysisSize(0);       // 拡大はしない（拡大すると人物の検出が不安定になる動画があるため）
   const rp = window.__GSA_REPLAY;           // 検証用：取得済みサンプルの再利用
@@ -607,7 +637,7 @@ async function analyze(){
   const tA = performance.now();
   const scan1 = newScanStat();      // スイング探索の内訳（シーク待ち・提示確認・姿勢推定・描画その他）。処理時間ログで支配的な待ちを特定するため
   let samples1 = null, cr = null, scanned1 = 0;      // scanned1＝パス1で実際に取得した総コマ数（処理時間ログ用。最終サンプル数だけでは再取得分が見えない）
-  if (dbg.dt1 || dbg.noShrink || S.dur <= 25) {          // 検証指定時と短い動画は従来どおり全体スキャン
+  if (dbg.dt1 || dbg.noShrink || S.dur <= 12) {          // 検証指定時と短い動画は全体スキャン（dt1 の決め方で取得数は約60コマに収まる）
     const n1 = Math.floor((S.dur - 0.05)/dt1);
     const t1 = []; for (let i=0;i<=n1;i++) t1.push(i*dt1);
     resetPose();
@@ -615,23 +645,21 @@ async function analyze(){
     samples1 = await scanTimes(t1, (i, t) => { if (i % 3 === 0) setPhase('スイングを探しています…', 0.05 + 0.40*i/Math.max(1,n1), `${fmt(t)} / ${fmt(S.dur)}`); }, 25, scan1);
     cr = coarse(samples1);
   } else {
-    // 初回チャンクは末尾最大60秒（従来は動画長の30%で、289秒動画では86.8秒＝434サンプル取得していた）。
-    // 見つからず前に広げるときは取得済みの区間を再取得せず、新規区間だけ取得して統合する
-    // （2026-12-15：33秒の動画で候補の構え文脈が0.12秒足りず、取得済み75コマを捨てて150コマを
-    // 取り直し、合計225コマ取得して探索に356秒かかった実機報告。区間ごとに姿勢推定をリセット
-    // して統合するためサンプルはわずかに変わり得るが、69本のキャッシュサンプルで旧手順と比較し
-    // 採用結果（t0/ti/sf）の差分0を確認した）
-    // 初回チャンクは末尾最大20秒（2026-12-20：録画が長くなっても後ろから
-    // 探索して再生までの待ちを短くするため、従来の最大60秒から縮めた。
-    // 最後のスイングは後ろにあるため通常はこの区間で見つかり、構えの文脈が
-    // 足りなければ不足分だけ、見つからなければ倍に広げて取得済みを再利用する。
-    // 採用条件は従来と同じなので、同じスイングが選ばれる）
-    let chunk = dbg.noShrink ? Math.min(S.dur, Math.max(15, S.dur * 0.3)) : Math.min(S.dur, Math.max(12, Math.min(20, S.dur * 0.2)));
-    const dtC = longVideo ? dt1 * 2 : dt1;      // 長い動画はまず0.4秒間隔で候補を探し、候補の前後だけ0.2秒間隔で取り直して確認する（下記）
+    // 初回チャンクは末尾12秒固定（2026-12-24：「一番後ろから解析を
+    // 始めているのに、最後のスイングから録画停止までの時間が同じでも
+    // 録画が長いと解析時間が長くなる」報告への対応。従来は25秒以下は
+    // 全体スキャン、チャンクも動画長に応じて12〜20秒へ広がり、60秒超では
+    // 粗い間隔＋確認の二重取得まであったため、探索量自体が録画長で
+    // 変わっていた）。いまは録画長によらず末尾12秒・0.2秒間隔の
+    // 約60コマから探し、見つからなければ倍に、構えの文脈だけが
+    // 足りなければ不足分だけ前に広げて、取得済み区間は再取得しない。
+    // 採用条件は従来と同じなので、同じスイングが選ばれる。探索量が
+    // 増えるのは、最後のスイングが末尾から遠い場合だけになる
+    let chunk = 12;
     let prevCs = S.dur, prevSmp = [];
     while (true) {
       const cs = Math.max(0, S.dur - chunk);
-      const ts = []; const n = Math.floor((Math.min(S.dur - 0.05, prevCs - 1e-9) - cs)/dtC); for (let i=0;i<=n;i++) ts.push(cs + i*dtC);
+      const ts = []; const n = Math.floor((Math.min(S.dur - 0.05, prevCs - 1e-9) - cs)/dt1); for (let i=0;i<=n;i++) ts.push(cs + i*dt1);
       resetPose();
       scanned1 += ts.length;
       const seg = await scanTimes(ts, (i, t) => { if (i % 3 === 0) setPhase('スイングを探しています（末尾から）…', 0.05 + 0.40*i/Math.max(1, n), `${fmt(t)} / ${fmt(S.dur)}`); }, 25, scan1);
@@ -643,45 +671,14 @@ async function analyze(){
       // まだバックスイングの途中であり、そのまま採用すると区間開始がバックスイング開始より後へ切り取られる
       // （2026-12-11-b-2026年12月後.MOV／2026-12-11-f-2026年12月前.MOV：sf約6で文脈は約1〜2.6秒しか無かった）
       if (r && r.how === 'y' && r.t0 >= cs + Math.max(1.0, 1.2 + 0.4 * r.sf)) {
-        if (dtC > dt1) {
-          // 粗い間隔で見つけた候補は、その前後だけ従来の0.2秒間隔で取り直し、同じスイングが確認できた場合だけ採用する。
-          // 確認できなければ採用せず、チャンクを広げて探し直す（全体まで広げても確認できなければ下の従来方式に戻る）
-          const rw0 = Math.max(cs, r.t0 - (2.5 + 0.8 * r.sf)), rw1 = Math.min(S.dur - 0.05, r.ti + Math.max(4, 2.5 * r.sf));
-          const rt = []; const rn = Math.floor((rw1 - rw0)/dt1); for (let i=0;i<=rn;i++) rt.push(rw0 + i*dt1);
-          resetPose();
-          scanned1 += rt.length;
-          const rsmp = await scanTimes(rt, (i, t) => { if (i % 3 === 0) setPhase('スイングの位置を確認しています…', 0.40 + 0.05*i/Math.max(1, rn), `${fmt(t)} / ${fmt(S.dur)}`); }, 25, scan1);
-          let rr = null; try { rr = detectSwing(rsmp); } catch (e) { rr = null; }
-          // 同じスイングかは動き出しの近さで見る：通常速度のスイングでは0.4秒間隔だとインパクトを取り違えて
-          // ti が2秒以上ずれることがある（f-1W-補助線ありの参照用.mov で確認）ため、ti の近さは条件にしない
-          if (rr && rr.how === 'y' && rr.t0 >= cs + Math.max(1.0, 1.2 + 0.4 * rr.sf) && Math.abs(rr.t0 - r.t0) <= 2.0) {
-            const byT = new Map(); for (const s of smp) byT.set(Math.round(s.t * 1000), s); for (const s of rsmp) byT.set(Math.round(s.t * 1000), s);
-            samples1 = [...byT.values()].sort((a, b) => a.t - b.t);
-            setPass1Evidence(rr);
-            cr = { t0:rr.t0, ti:rr.ti, sf:rr.sf, tStart:(r.tStart && r.tStart > cs + 1e-6) ? r.tStart : ((rr.tStart && rr.tStart > rw0 + 1e-6) ? rr.tStart : 0) };
-            break;
-          }
-        } else {
-          samples1 = smp;
-          setPass1Evidence(r);
-          // チャンク開始時刻そのものは映像の切り替わりではないので、シーン先頭としてパス2窓を切り取らない
-          // （チャンク内で実際に切り替わりが検出された場合だけ、その時刻を tStart とする）
-          cr = { t0:r.t0, ti:r.ti, sf:r.sf, tStart:(r.tStart && r.tStart > cs + 1e-6) ? r.tStart : 0 };
-          break;
-        }
-      }
-      if (cs <= 0) {
-        if (dtC > dt1) {
-          // 粗い間隔では確認できなかった：従来どおり0.2秒間隔・長辺1024で全体を取得して判定する（遅いが従来と同じ結果・エラーになる）
-          setAnalysisSize(1024);
-          const ft = []; const fn = Math.floor((S.dur - 0.05)/dt1); for (let i=0;i<=fn;i++) ft.push(i*dt1);
-          resetPose();
-          scanned1 += ft.length;
-          samples1 = await scanTimes(ft, (i, t) => { if (i % 3 === 0) setPhase('スイングを探しています…', 0.05 + 0.40*i/Math.max(1, fn), `${fmt(t)} / ${fmt(S.dur)}`); }, 25, scan1);
-          cr = coarse(samples1);
-        } else { samples1 = smp; cr = coarse(smp); }      // 全体まで広げたら従来どおり判定する（人物が見つからない場合のエラーも従来どおり）
+        samples1 = smp;
+        setPass1Evidence(r);
+        // チャンク開始時刻そのものは映像の切り替わりではないので、シーン先頭としてパス2窓を切り取らない
+        // （チャンク内で実際に切り替わりが検出された場合だけ、その時刻を tStart とする）
+        cr = { t0:r.t0, ti:r.ti, sf:r.sf, tStart:(r.tStart && r.tStart > cs + 1e-6) ? r.tStart : 0 };
         break;
       }
+      if (cs <= 0) { samples1 = smp; cr = coarse(smp); break; }      // 全体まで広げたら従来どおり判定する（人物が見つからない場合のエラーも従来どおり）
       // スイングの形は確認できたが構えの文脈だけが足りない場合は、チャンクを倍にせず
       // 文脈が足りる位置まで少しだけ前に広げる（不足が0.12秒でも倍に広げると新規区間だけで
       // 75コマ取得することになる。2026-12-15 実機報告）。広げ幅は不足分＋0.6秒で、
@@ -695,6 +692,7 @@ async function analyze(){
   }
   if (S.tm) { S.tm.pass1 = (performance.now() - tA) / 1000; finishScanStat(scan1, S.tm.pass1); S.tm.scan1 = scan1; }
 
+  throwIfIntakeCancelled();
   /* パス2：スイング付近を細かくスキャン（テイクバック開始の少し前〜フィニッシュ後まで。スローモーションなら広く・やや粗く） */
   setAnalysisSize(0);
   let w0 = Math.max(cr.tStart || 0, cr.t0 - (1.2 + 0.4*cr.sf)), w1 = Math.min(S.dur - 0.05, cr.ti + Math.max(2.5, 1.8*cr.sf));

@@ -8,16 +8,80 @@ const fmt = t => t.toFixed(2) + ' s';
    （旧ビルドへ戻しても設定が読めるようにするため）。統一するのは読み書きの入口だけで、
    1つのJSONへはまとめない（1か所の破損で全設定を失ったり、Stage Managerの2窓で
    全体を上書きし合ったりしないため）。検証関数を渡すと、不正な値は既定値に落ちる */
+/* 2つのGolfSwingAnalyzer同時使用（2026-12-24 ユーザー依頼：正面・後方を同時に撮影・解析）。
+   中継プログラムは起動ごとに別ポート（1つ目8765、2つ目8766、…）で立ち上がる。
+   2台目以降の画面は中継自身が http://127.0.0.1:<ポート>/GolfSwingAnalyzer.html で
+   配信して開く。同じファイルURL＋ハッシュ（#gsaRelayPort=8766）だとブラウザが
+   既存タブを再利用してハッシュが効かず、2つの画面とも1台目（8765）につながって
+   同じ映像になり、2台目の中継が孤立した（2026-12-24 実機報告）。そのため
+   中継から配信された画面では、接続先ポートから何台目かを確定し、ハッシュより
+   優先する。1台目は従来どおりファイルで開き、ハッシュ指定も受け付ける。
+   2台目以降は保存設定（カメラ・中継アドレス・録画方法・取り込み方法・モード・
+   探索キャッシュ等）を台ごとに分けて保持し、互いに上書きしない。
+   1台目（指定なし・8765）は従来キーそのままで、既存設定を引き継ぐ */
+const GSA_INSTANCE = (() => {
+  let port = 8765, num = 1, served = false;
+  try {
+    const src = (location.hash || '') + '&' + (location.search || '');
+    const mp = src.match(/gsaRelayPort=(\d{2,5})/), mn = src.match(/gsaInstance=(\d{1,2})/);
+    if (mp) { const p = +mp[1]; if (p >= 1024 && p <= 65535) port = p; }
+    if (mn) { const n = +mn[1]; if (n >= 1 && n <= 20) num = n; }
+    else if (port > 8765 && port <= 8784) num = port - 8765 + 1;
+    // 中継プログラムから配信された画面（http://127.0.0.1:8766/…）は、
+    // そのポートの台であることが確定している。ハッシュが古い・違う
+    // 場合でもポートを優先する
+    const lp = +(location.port || 0);
+    if ((location.protocol === 'http:' || location.protocol === 'https:')
+        && (location.hostname === '127.0.0.1' || location.hostname === 'localhost')
+        && lp >= 8765 && lp <= 8774) {
+      port = lp; num = lp - 8765 + 1; served = true;
+    }
+  } catch (e) {}
+  return { port, num, served, suffix: num > 1 ? '.' + num : '', label: num + '台目' };
+})();
 const Store = {
-  get(key, validate, fallback){ try { const v = localStorage.getItem(key); return (v != null && (!validate || validate(v))) ? v : fallback; } catch (e) { return fallback; } },
-  set(key, value){ try { localStorage.setItem(key, String(value)); } catch (e) {} },
-  del(key){ try { localStorage.removeItem(key); } catch (e) {} },
-  getJSON(key, validate, fallback){ try { const v = JSON.parse(localStorage.getItem(key) || 'null'); return (v != null && (!validate || validate(v))) ? v : fallback; } catch (e) { return fallback; } },
-  setJSON(key, value){ try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {} }
+  key(key){ return key + GSA_INSTANCE.suffix; },      // 実キー（storageイベントの比較用）
+  get(key, validate, fallback){ try { const v = localStorage.getItem(Store.key(key)); return (v != null && (!validate || validate(v))) ? v : fallback; } catch (e) { return fallback; } },
+  set(key, value){ try { localStorage.setItem(Store.key(key), String(value)); } catch (e) {} },
+  del(key){ try { localStorage.removeItem(Store.key(key)); } catch (e) {} },
+  getJSON(key, validate, fallback){ try { const v = JSON.parse(localStorage.getItem(Store.key(key)) || 'null'); return (v != null && (!validate || validate(v))) ? v : fallback; } catch (e) { return fallback; } },
+  setJSON(key, value){ try { localStorage.setItem(Store.key(key), JSON.stringify(value)); } catch (e) {} }
 };
+if (GSA_INSTANCE.suffix) {
+  // 2台目以降の初回だけ、1台目の一般設定を初期値として引き継ぐ。
+  // カメラ指定・中継アドレスは引き継がない（両方が同じカメラ・同じ中継を指して
+  // 奪い合わないため）。解像度・fpsの希望だけは引き継ぐ
+  try {
+    for (const k of ['gsa.importSrc','gsa.loadMode','gsa.recMode','gsa.zoomTools','gsa.chkLines','gsa.thick','gsa.expW','gsa.recMethod','gsa.relayOutputMode','gsa.recAppNg']) {
+      if (localStorage.getItem(Store.key(k)) == null) {
+        const v = localStorage.getItem(k);
+        if (v != null) localStorage.setItem(Store.key(k), v);
+      }
+    }
+    for (const k of ['gsa.recCam','gsa.relay']) {
+      if (localStorage.getItem(Store.key(k)) == null) {
+        const o = JSON.parse(localStorage.getItem(k) || 'null');
+        if (o && typeof o === 'object') {
+          const keep = {};
+          if (o.res != null) keep.res = o.res;
+          if (o.fps != null) keep.fps = o.fps;
+          if (o.userSet != null) keep.userSet = o.userSet;
+          localStorage.setItem(Store.key(k), JSON.stringify(keep));
+        }
+      }
+    }
+  } catch (e) {}
+  // どちらの画面か分かるよう、タイトルと見出しに何台目かを付ける
+  try {
+    document.title = 'GolfSwingAnalyzer（' + GSA_INSTANCE.label + '）';
+    const h1 = document.querySelector('h1');
+    if (h1) h1.textContent = 'GolfSwingAnalyzer（' + GSA_INSTANCE.label + '）';
+  } catch (e) {}
+}
 
 const S = {
   file:null, url:null, vw:0, vh:0, dur:0, fps:30,
+  src:{ kind:'mp4' },      // フレーム供給元：'mp4'＝動画ファイル（動画要素／高速復号）、'mjpeg'＝中継録画のJPEGフレーム列（frames/ptsSec/rotation等を保持し、動画要素は使わない）
   setup:null, T:1, dirx:1, view:'back', viewAuto:'back',
   O:null, Oauto:false, Onote:'',
   start:0, end:0, t0:0, tp:0,
@@ -31,27 +95,125 @@ const S = {
   timeLogOn:false,          // 読み込み直後に動画右上へ出す処理時間の表示（アプリ起動時はOFF。2026-12-22 ユーザー依頼）。設定一番下でON/OFFできるが、次回起動時は再びOFFに戻る
   diagOn:false,             // 動画表示中に左上へ出す診断文字の表示（アプリ起動時はOFF。2026-12-22 ユーザー依頼）。設定一番下でON/OFFできるが、次回起動時は再びOFFに戻る
   expW:0,                   // 書き出し横幅（px）：0＝自動（ズーム・パンで表示に使っている部分の元動画解像度そのまま、既定）、正の値＝その横幅で書き出す（高さは縦横比維持）。設定で変更でき、localStorage（gsa.expW）に保存して再起動後も保持する（09で読み込む）
-  analyzed:false, busy:false,
+  analyzed:false, busy:false, stab:null,      // スタビライズ状態。動画を取得して自動判定するまでは null（設定は初期値OFF・判定理由は空）
   dupSuspected:false       // 同じ画の重複コマが疑われる動画（録画でカメラの実コマより速いfpsで保存された等）。コマ送りで同じ画を飛ばす判断に使う
 };
+
+/* フレーム供給元の判定と、高速復号（decodeAt）可否の集約。
+   中継録画のMJPEGで処理方式では、解析スキャン・付け根検出・
+   スタビライズ・書き出しまで全てJPEGフレーム列から供給するので常に真とし、
+   動画要素へのシークへは決して落とさない（動画要素には前の動画が残って
+   いる場合があり、落とすと別の動画の絵を解析してしまう）。
+   MP4方式の判定条件はURLがあり decodeAt と VideoDecoder が使えること。
+   高速復号は moov 等の索引部と必要な区間のコマだけを範囲読みする
+   （js/08 demux）ため、ファイル全体の大きさでは制限しない
+   （2026-12-24：録画が長いほど全体を読み出して解析が遅くなっていた） */
+function srcIsMjpeg(){ return !!(S.src && S.src.kind === 'mjpeg' && Array.isArray(S.src.frames) && S.src.frames.length); }
+function frameFastAvailable(){
+  if (srcIsMjpeg()) return true;
+  return !!(S.url && typeof decodeAt === 'function' && ('VideoDecoder' in window));
+}
+function mjpegPtsSec(){ return srcIsMjpeg() ? S.src.ptsSec : null; }
+function mjpegFrameIndexAt(t){      // 時刻tに表示されているJPEGフレーム番号（pts基準。格子ずれ対策）
+  const pts = mjpegPtsSec(); if (!pts || !pts.length) return -1;
+  let lo = 0, hi = pts.length - 1;
+  if (t <= pts[0]) return 0;
+  while (lo < hi) { const midI = (lo + hi + 1) >> 1; if (pts[midI] <= t + 0.0001) lo = midI; else hi = midI - 1; }
+  return lo;
+}
+function mjpegFrameIdxList(){      // JPEGフレーム番号→表示グリッドのコマ番号の一覧。ptsの揺れで2コマが同じ格子に入っても後ろのコマを捨てず、次の空き格子へずらして全実コマを残す（捨てると再生でコマが飛ぶ。2026-12-24 実機報告）。格子が空く場所は登録側（fcRegisterMjpeg）が重複コマで埋める
+  if (!srcIsMjpeg()) return null;
+  const src = S.src, fps = Math.max(1, S.fps || 30);
+  if (src._frameIdx && src._frameIdxFps === fps && src._frameIdx.length === src.frames.length) return src._frameIdx;
+  const list = new Array(src.frames.length);
+  let prev = -1;
+  for (let i = 0; i < src.frames.length; i++) {
+    const idx = Math.max(prev + 1, Math.round((src.ptsSec[i] || 0) * fps));
+    list[i] = idx; prev = idx;
+  }
+  src._frameIdx = list; src._frameIdxFps = fps;
+  return list;
+}
+function mjpegIdxOfFrame(i){      // JPEGフレーム番号→表示グリッドのコマ番号（pts基準・単調）
+  const list = mjpegFrameIdxList(); if (!list || i < 0 || i >= list.length) return 0;
+  return list[i];
+}
+function mjpegFrameForIdx(idx){      // 表示グリッドのコマ番号→その格子の実フレーム番号（重複格子では最も近い実フレーム）
+  const list = mjpegFrameIdxList(); if (!list || !list.length) return -1;
+  let lo = 0, hi = list.length - 1;
+  while (lo < hi) { const midI = (lo + hi + 1) >> 1; if (list[midI] <= idx) lo = midI; else hi = midI - 1; }
+  if (lo + 1 < list.length && Math.abs(list[lo + 1] - idx) < Math.abs(list[lo] - idx)) lo++;
+  return lo;
+}
+function mjpegIdxAtTime(t){      // 時刻tに表示されている実フレームの格子番号
+  const fi = mjpegFrameIndexAt(t);
+  return fi < 0 ? 0 : mjpegIdxOfFrame(fi);
+}
+function mjpegTimeOfIdx(idx){      // 格子番号の時刻（実フレームの格子ではそのpts、重複格子では格子時刻）
+  const list = mjpegFrameIdxList(); if (!list || !list.length) return Math.max(0, idx) / Math.max(1, S.fps || 30);
+  const fi = mjpegFrameForIdx(idx);
+  return (fi >= 0 && list[fi] === idx) ? (S.src.ptsSec[fi] || 0) : Math.max(0, idx) / Math.max(1, S.fps || 30);
+}
+function mjpegMaxIdx(){ const list = mjpegFrameIdxList(); return list && list.length ? list[list.length - 1] : 0; }
+
 const video = document.createElement('video');
 video.muted = true; video.playsInline = true; video.preload = 'auto';
 let wv = video;          // 作業用の動画要素：初回の解析は video を使い、解析後に別の要素に切り替える（プレビューを自由に動かせるようにするため）
 video.style.cssText = 'position:fixed;left:0;top:0;width:160px;height:90px;opacity:0.01;pointer-events:none';      // 2pxの極小表示では、PC（Chrome）で提示コマが間引かれて飛ぶ疑いがあるため、提示対象として十分な大きさにする（不透明度0.01で画面にはほぼ見えない。実機診断: PCで描画9/18msでも飛8・復8、iPadでは正常）
 document.body.appendChild(video);
 
+/* 解析の中断（2026-12-24 ユーザー依頼：録画を停止して解析中に「設定」を
+   クリックしたら解析を中断して設定に入る）。
+   録画停止後の準備（直接録画の確定・中継の変換と取得）から読み込み・
+   画像認識・補助線計算までを1つの世代（gen）として扱い、「設定」で
+   世代を進めて無効化する。遅れて完了した処理は世代違いを見て画面・
+   設定・表示中の動画を上書きせずに終わる。スキャン等の長い処理は
+   区切りごとに中断を確認して早く止まる。中継の変換そのものや直接
+   録画の確定は止めない（録画を失わないため。終わった録画は設定の
+   「中断した録画を読み込む」／「最新の録画を読み込む」から読み込める） */
+let intakeGen = 0;              // 現在有効な読み込み・解析の世代。中断・新しい開始で進む
+let intakeActiveGen = 0;        // 進行中の読み込み・解析（録画停止後の準備を含む）の世代。無ければ0
+let cancelledRecFile = null, cancelledRecOpts = null, cancelledRecUrl = '';      // 中断した直接録画（読み込み直し・保存用に保持する）
+function beginIntakeGen(){ intakeActiveGen = ++intakeGen; return intakeActiveGen; }
+function endIntakeGen(gen){ if (intakeActiveGen === gen) intakeActiveGen = 0; }
+function intakeIsCancelled(gen){ return gen != null && gen !== intakeGen; }
+function intakeCancelPending(){ return !!intakeActiveGen && intakeActiveGen !== intakeGen; }      // 進行中の処理が中断済みか（世代を持たない下位処理用）
+function intakeCancelError(){ const e = new Error('解析を中断しました'); e.gsaIntakeCancel = true; return e; }
+function throwIfIntakeCancelled(gen){ if (gen != null ? intakeIsCancelled(gen) : intakeCancelPending()) throw intakeCancelError(); }
+function setAnalysisCancelNote(txt, file, opts){      // 設定上部に中断の案内と、直接録画の読み込み直し・保存を出す。txt が空なら消す
+  const box = $('#analysisCancelBox'), note = $('#analysisCancelNote'), btn = $('#btnCancelledRecLoad'), save = $('#cancelledRecSave');
+  if (file !== undefined) {      // file 省略時は保持中の録画を残す（別の解析の中断案内で消さない）。null 明示で消す
+    cancelledRecFile = file || null; cancelledRecOpts = opts || null;
+    if (cancelledRecUrl) { try { URL.revokeObjectURL(cancelledRecUrl); } catch (e) {} cancelledRecUrl = ''; }
+  }
+  if (!box || !note) return;
+  if (!txt) { box.classList.add('hidden'); note.textContent = ''; if (btn) btn.classList.add('hidden'); if (save) save.classList.add('hidden'); return; }
+  note.textContent = txt;
+  box.classList.remove('hidden');
+  if (btn) btn.classList.toggle('hidden', !cancelledRecFile);
+  if (save) {
+    if (cancelledRecFile) {
+      if (!cancelledRecUrl) cancelledRecUrl = URL.createObjectURL(cancelledRecFile);
+      save.href = cancelledRecUrl; save.download = cancelledRecFile.name || 'recording.mp4';
+      save.classList.remove('hidden');
+    } else save.classList.add('hidden');
+  }
+}
+
 /* ---------------- UI helpers ---------------- */
 let phaseEls = null;
 let barHintDbg = '';      // 上部タップ案内の判定値（js/12 が更新し、診断行に付ける。実機スクショで判定の内訳を確認するため）
 function setPhase(txt, frac, status){
-  if (!phaseEls) phaseEls = { ov:$('#overlay'), ec:$('#btnErrClose'), ph:$('#phase'), fl:$('#fill'), st:$('#status') };
+  if (intakeCancelPending()) return;      // 中断済みの解析が遅れて進捗を出して、設定・新しい画面を上書きしない
+  if (!phaseEls) phaseEls = { ov:$('#overlay'), ec:$('#btnErrClose'), ph:$('#phase'), fl:$('#fill'), st:$('#status'), er:$('#err') };
+  if (phaseEls.er && phaseEls.er.textContent) phaseEls.er.textContent = '';      // 前のエラー文を進捗表示に残さない
   phaseEls.ov.classList.remove('hidden'); phaseEls.ec.classList.add('hidden');
   if (txt != null && phaseEls.ph.textContent !== txt) phaseEls.ph.textContent = txt;
   if (frac != null) { const w = Math.round(frac*100) + '%'; if (phaseEls.fl.style.width !== w) phaseEls.fl.style.width = w; }      // 書き出し・解析では毎コマ呼ばれるので、変わっていない表示は書き直さない
   if (status != null && phaseEls.st.textContent !== status) phaseEls.st.textContent = status;
 }
 let errKeepPrev = false;      // エラーを閉じたときに前の動画の表示を残すか（読み込み前チェックで弾いた場合。10の閉じるボタンで使う）
-function showError(msg, keepPrev){ errKeepPrev = !!keepPrev; $('#overlay').classList.remove('hidden'); $('#err').textContent = msg; $('#btnErrClose').classList.remove('hidden'); }
+function showError(msg, keepPrev){ errKeepPrev = !!keepPrev; $('#overlay').classList.remove('hidden'); $('#phase').textContent = 'エラーが発生しました'; $('#status').textContent = ''; $('#fill').style.width = '0%'; $('#err').textContent = msg; $('#btnErrClose').classList.remove('hidden'); }      // 前の進捗（「初回再生の準備中…」等）をエラー表示に残さない（2026-12-24 スクリーンショット）
 function hideOverlay(){ $('#overlay').classList.add('hidden'); }
 
 /* ---------------- 動画の読み込み・シーク ---------------- */
@@ -83,20 +245,21 @@ function seekCore(t, el, capMs){
   });
 }
 async function reviveVideo(el){                    // 動画要素がエラー状態・読み込みが外れた状態（iPad のメモリ不足など）のとき、同じ動画を読み直す
-  if (!S.url) return;
+  if (!S.url || srcIsMjpeg()) return;      // JPEG方式では動画要素を使わない（前の動画を読み直さない）
   try {
     el.src = S.url; el.load();
     await new Promise(res => { const h = () => { el.removeEventListener('loadeddata', h); res(); }; el.addEventListener('loadeddata', h); setTimeout(res, 6000); });
   } catch (e) {}
 }
 async function seek(t, el, capMs){
+  if (srcIsMjpeg()) return;      // JPEG方式では動画要素をシークしない（呼び出し側はフレームキャッシュ／decodeAtで表示する）
   el = el || wv;
   t = Math.min(Math.max(0, t), Math.max(0, S.dur - 0.001));
   if (el.error || el.readyState === 0) await reviveVideo(el);
   await seekCore(t, el, capMs);
 }
 async function ensureWork(){                        // 解析・書き出し用の動画要素を用意する（無ければ作り、読み込めなければ従来どおり video を共用する）
-  if (wv !== video || !S.url) return;
+  if (wv !== video || !S.url || srcIsMjpeg()) return;
   const url0 = S.url, seq0 = (typeof videoSeq !== 'undefined' ? videoSeq : 0);
   let w = null;
   try {
@@ -114,6 +277,41 @@ async function ensureWork(){                        // 解析・書き出し用�
   }
 }
 function releaseWork(){ if (wv !== video) { try { wv.removeAttribute('src'); wv.load(); wv.remove(); } catch (e) {} } wv = video; }
+/* MP4/MOV のトップレベルボックス一覧を、mdat 本体を読まずに得る。
+   ボックスヘッダだけを窓読み（4MB）しながら大きさで飛ばすので、
+   録画が長くても読み出し量はボックス数（通常は数個、断片化MP4でも
+   moof の数）に比例するだけで、映像データ量には比例しない。
+   高速復号の索引構築（js/08 demux）・fps判定・キーフレーム修復の
+   事前判定で共用する。読めない形式では null を返し、呼び出し側は
+   従来の全体読みへ落とす */
+async function readTopBoxes(file){
+  try {
+    if (!file || !(file.size > 8) || typeof file.slice !== 'function') return null;
+    const out = [];
+    let winStart = -1, win = null;
+    const byteAt = async pos => {
+      if (!win || pos < winStart || pos + 16 > winStart + win.byteLength) {
+        winStart = pos;
+        win = await file.slice(pos, Math.min(file.size, pos + 4 * 1024 * 1024)).arrayBuffer();
+        if (!win.byteLength) return null;
+      }
+      return new DataView(win, pos - winStart);
+    };
+    let o = 0;
+    while (o + 8 <= file.size && out.length < 200000) {
+      const dv = await byteAt(o);
+      if (!dv || dv.byteLength < 8) break;
+      let sz = dv.getUint32(0), hdr = 8;
+      const t = String.fromCharCode(dv.getUint8(4), dv.getUint8(5), dv.getUint8(6), dv.getUint8(7));
+      if (sz === 1) { if (dv.byteLength < 16) break; sz = Number(dv.getBigUint64(8)); hdr = 16; }
+      else if (sz === 0) sz = file.size - o;
+      if (!(sz >= hdr) || o + sz > file.size) return null;      // 壊れた大きさ：全体読みの従来経路に任せる
+      out.push({ t, o, sz, hdr });
+      o += sz;
+    }
+    return out.length && o >= file.size - 8 ? out : (out.length ? out : null);
+  } catch (e) { return null; }
+}
 async function sniffCodec(file){          // ファイルの先頭と末尾（moov は末尾にあることも多い）から映像コーデックの目印を探す（エラーの理由を具体的にするため）
   try {
     let s = '';
@@ -201,6 +399,34 @@ async function detectBadKeys(file){          // MP4/MOV の映像トラックに
 }
 async function repairBadKeys(file){          // キーフレーム位置表（stss）が無い MP4/MOV を、読み込み時にアプリ内で修復する：映像サンプルの中身を見て本物のキーフレーム（IDR）を探し、stss を作って moov に挿入した Blob を返す。修復後は通常の動画とまったく同じにシークできる。失敗したら null（元のファイルで読み込む）
   try {
+    // 事前判定：moov だけを範囲読みし、修復できる形（avc1 でサンプル表に
+    // 実サンプルがある）でなければ、ファイル全体を読まずに戻る。
+    // 直接録画の断片化MP4は stsz が空で修復対象外なのに、従来は全体を
+    // 読み出してから null を返しており、録画が長いほど無駄に遅かった
+    // （2026-12-24）。判定できない場合は従来どおり全体読みで確かめる
+    const topBoxes = await readTopBoxes(file);
+    const moovBox = topBoxes && topBoxes.find(b => b.t === 'moov');
+    if (moovBox) {
+      const mb = await file.slice(moovBox.o, moovBox.o + moovBox.sz).arrayBuffer();
+      const mdv = new DataView(mb), mu8 = new Uint8Array(mb);
+      const mType = o => String.fromCharCode(mu8[o], mu8[o + 1], mu8[o + 2], mu8[o + 3]);
+      const mBoxes = (s, e) => { const r = []; let o = s; while (o + 8 <= e) { let sz = mdv.getUint32(o), hdr = 8; if (sz === 1) { sz = Number(mdv.getBigUint64(o + 8)); hdr = 16; } else if (sz === 0) sz = e - o; if (sz < 8 || o + sz > e) break; r.push({ t:mType(o + 4), o, sz, hdr }); o += sz; } return r; };
+      const mFind = (s, e, path) => { if (!path.length) return { s, e }; for (const b of mBoxes(s, e)) { if (b.t !== path[0]) continue; if (path.length === 1) return { s:b.o + b.hdr, e:b.o + b.sz, box:b }; const r = mFind(b.o + b.hdr, b.o + b.sz, path.slice(1)); if (r) return r; } return null; };
+      let repairable = null;
+      for (const tr of mBoxes(moovBox.hdr, moovBox.sz)) {
+        if (tr.t !== 'trak') continue;
+        const h = mFind(tr.o + tr.hdr, tr.o + tr.sz, ['mdia', 'hdlr']); if (!h || mType(h.s + 8) !== 'vide') continue;
+        const sb = mFind(tr.o + tr.hdr, tr.o + tr.sz, ['mdia', 'minf', 'stbl']); if (!sb) continue;
+        const kids = mBoxes(sb.s, sb.e), kb = t => kids.find(b => b.t === t);
+        const stsdB = kb('stsd'), stszB = kb('stsz');
+        if (!stsdB || !stszB || kids.some(b => b.t === 'stss')) { repairable = false; break; }
+        if (mType(stsdB.o + stsdB.hdr + 12) !== 'avc1') { repairable = false; break; }
+        const nSamp = mdv.getUint32(stszB.o + stszB.hdr + 8);
+        repairable = nSamp > 0 && nSamp <= 3000000;
+        break;
+      }
+      if (repairable === false) return null;
+    }
     const buf = await file.arrayBuffer();
     const u8 = new Uint8Array(buf), dv = new DataView(buf), n = buf.byteLength;
     const typeAt = o => String.fromCharCode(u8[o], u8[o + 1], u8[o + 2], u8[o + 3]);
@@ -282,6 +508,7 @@ async function repairBadKeys(file){          // キーフレーム位置表（st
 async function loadVideo(file){
   releaseWork();
   if (S.url) URL.revokeObjectURL(S.url);
+  S.srcFile = file;      // いま動画要素が指している実ファイル（修復後Blobを含む）。高速復号の範囲読みはこのファイルから読む（S.file は元のファイルのままで、修復でずれた位置と合わないため）
   S.url = URL.createObjectURL(file);
   video.src = S.url;
   await new Promise((res, rej) => {
@@ -359,8 +586,19 @@ async function fpsFromContainer(file){          // MP4/MOV の stts（フレー�
   try {
     let f = walk(await file.slice(0, Math.min(file.size, 4 * 1024 * 1024)).arrayBuffer());
     if (!f && file.size > 4 * 1024 * 1024) f = walk(await file.slice(Math.max(0, file.size - 8 * 1024 * 1024)).arrayBuffer());
-    if (!f && S.dur > 0 && file.size <= 256 * 1024 * 1024) {      // stts で読めない形式（断片化MP4等）は、総フレーム数÷長さで求める。録画直後は引き継いだ実測fpsよりこちらの実値を優先する（実測は表示リフレッシュで水増しされる場合がある）
-      const samples = countSamples(await file.arrayBuffer());
+    if (!f && S.dur > 0) {      // stts で読めない形式（断片化MP4等）は、総フレーム数÷長さで求める。録画直後は引き継いだ実測fpsよりこちらの実値を優先する（実測は表示リフレッシュで水増しされる場合がある）
+      // mdat 本体は読まず、moov／moof（索引部）だけを範囲読みして数える。
+      // 従来はファイル全体を読み出しており、直接録画が長いほど遅かった（2026-12-24）
+      let samples = 0;
+      const tops = await readTopBoxes(file);
+      if (tops) {
+        for (const b of tops) {
+          if (b.t !== 'moov' && b.t !== 'moof') continue;
+          samples += countSamples(await file.slice(b.o, b.o + b.sz).arrayBuffer());
+        }
+      } else if (file.size <= 256 * 1024 * 1024) {
+        samples = countSamples(await file.arrayBuffer());      // ボックス一覧が読めない形式だけ従来の全体読み
+      }
       if (samples > 10) { const g = samples / S.dur; if (g >= 5 && g <= 1000) f = g; }
     }
     return f;

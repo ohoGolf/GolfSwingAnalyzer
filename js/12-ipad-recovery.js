@@ -11,6 +11,7 @@ async function wake(){
   const op0 = userOpSeq;      // 復帰処理中にユーザーが操作したら、古い位置へシーク・停止して上書きしない
   try {
     stopPlayAll();      // 待機中の印（previewBusy）は外から落とさない（実行中の表示処理ループの排他を壊し、二重ループになるため。固まった処理は世代管理と上限時間で見捨てられる）
+    if (srcIsMjpeg()) { fitView(); paint(); updateTimeUI(); return; }      // JPEG方式は動画要素を起こさず、表示コマのJPEGフレームを描き直すだけ
     if (video.error || video.readyState < 2) await reviveVideo(video);
     if (op0 !== userOpSeq || playing || playStarting || previewBusy || previewNext !== null || stepQueue.length) return;
     const t = Math.min(Math.max(previewT, 0), Math.max(0, S.dur - 0.06));
